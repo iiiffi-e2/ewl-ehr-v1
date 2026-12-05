@@ -8,7 +8,10 @@ import {
 } from '../integrations/yardi/yardiFhirPollConfig.js';
 import { createRedisSyncCursorStore } from '../integrations/yardi/yardiFhirPollCursor.js';
 import { runYardiFhirSyncForTarget } from '../integrations/yardi/yardiFhirSync.js';
-import type { YardiFhirPollTarget } from '../integrations/yardi/yardiFhirTypes.js';
+import type {
+  YardiFhirPollTarget,
+  YardiFhirSyncSummary,
+} from '../integrations/yardi/yardiFhirTypes.js';
 
 import { getRedisConnection } from './connection.js';
 import { YARDI_FHIR_POLL_QUEUE, yardiFhirPollQueue } from './queue.js';
@@ -76,7 +79,7 @@ export async function registerYardiFhirPollSchedule(): Promise<void> {
   );
 }
 
-async function processJob(job: Job<YardiFhirPollJobData>): Promise<void> {
+async function processJob(job: Job<YardiFhirPollJobData>): Promise<YardiFhirSyncSummary[]> {
   const cursorStore = createRedisSyncCursorStore();
   const targets = resolveTargets(job.data);
 
@@ -85,16 +88,22 @@ async function processJob(job: Job<YardiFhirPollJobData>): Promise<void> {
       jobId: job.id,
       targetCount: targets.length,
       skipCaspio: job.data.skipCaspio ?? false,
+      skipService: job.data.skipService !== false,
     },
     'yardi_fhir_poll_job_started',
   );
 
+  const summaries: YardiFhirSyncSummary[] = [];
   for (const target of targets) {
-    await runYardiFhirSyncForTarget(target, {
-      cursorStore,
-      skipCaspio: job.data.skipCaspio,
-    });
+    summaries.push(
+      await runYardiFhirSyncForTarget(target, {
+        cursorStore,
+        skipCaspio: job.data.skipCaspio,
+        skipService: job.data.skipService,
+      }),
+    );
   }
+  return summaries;
 }
 
 function resolveTargets(data: YardiFhirPollJobData): YardiFhirPollTarget[] {

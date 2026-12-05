@@ -673,6 +673,8 @@ router.post('/admin/yardi-fhir-sync/run', authAdmin, async (req, res) => {
     const organizationId =
       typeof req.body?.organizationId === 'string' ? req.body.organizationId.trim() : undefined;
     const skipCaspio = req.body?.skipCaspio === true;
+    const skipService =
+      req.body?.skipService === true ? true : req.body?.skipService === false ? false : undefined;
     const communityId =
       typeof communityIdRaw === 'number'
         ? communityIdRaw
@@ -712,10 +714,11 @@ router.post('/admin/yardi-fhir-sync/run', authAdmin, async (req, res) => {
         communityId,
         organizationId,
         skipCaspio,
+        skipService,
       },
       {
         jobId,
-        removeOnComplete: true,
+        removeOnComplete: { age: 3600, count: 20 },
         removeOnFail: false,
       },
     );

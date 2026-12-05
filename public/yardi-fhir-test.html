@@ -113,6 +113,11 @@
       background: #2ea043;
     }
 
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
     button.secondary {
       background: #21262d;
       border: 1px solid #30363d;
@@ -402,7 +407,9 @@
 
       <div class="button-row">
         <button type="button" id="runSyncButton">Run Yardi Pull</button>
+        <button type="button" class="secondary" id="runFullPullButton">Run Full Pull</button>
       </div>
+      <p class="muted">Full pull runs every community in Poll Targets and uses the checkboxes above.</p>
       <div id="syncOutput" class="output">No sync run yet.</div>
       <div id="syncDetails"></div>
     </section>
@@ -486,6 +493,8 @@
     const syncOutput = document.getElementById('syncOutput');
     const syncDetails = document.getElementById('syncDetails');
     const runSyncButton = document.getElementById('runSyncButton');
+    const runFullPullButton = document.getElementById('runFullPullButton');
+    let fullPullTimer = null;
     const carePlanPatientId = document.getElementById('carePlanPatientId');
     const carePlanOutput = document.getElementById('carePlanOutput');
     const carePlanDetails = document.getElementById('carePlanDetails');
@@ -768,6 +777,7 @@
       }
 
       runSyncButton.disabled = true;
+      runFullPullButton.disabled = true;
       syncOutput.textContent = 'Running Yardi pull... this may take a minute.';
       syncDetails.innerHTML = '';
 
@@ -789,7 +799,118 @@
         syncDetails.innerHTML = `<div class="error-banner">${escapeHtml(error.message)}</div>`;
       } finally {
         runSyncButton.disabled = false;
+        runFullPullButton.disabled = false;
       }
+    };
+
+    const renderFullPullSummaries = (summaries) => {
+      if (!Array.isArray(summaries) || summaries.length === 0) {
+        return '<p class="muted">No poll targets were configured.</p>';
+      }
+
+      return summaries.map((summary) => {
+        const title = `${summary.companyKey || '—'} / ${summary.communityId ?? '—'} / ${summary.organizationId || '—'}`;
+        const errorBanner = Array.isArray(summary.errors) && summary.errors.length > 0
+          ? `<div class="error-banner"><strong>${summary.errors.length} error(s)</strong><pre>${escapeHtml(JSON.stringify(summary.errors, null, 2))}</pre></div>`
+          : '';
+        return `
+          <article class="patient-detail-card">
+            <div class="patient-detail-header">
+              <h3>${escapeHtml(title)}</h3>
+            </div>
+            ${errorBanner}
+            <div class="sync-summary">
+              <div class="sync-summary-item"><strong>Discovered</strong>${summary.patientsDiscovered ?? 0}</div>
+              <div class="sync-summary-item"><strong>Processed</strong>${summary.patientsProcessed ?? 0}</div>
+              <div class="sync-summary-item"><strong>Succeeded</strong>${summary.patientsSucceeded ?? 0}</div>
+              <div class="sync-summary-item"><strong>Failed</strong>${summary.patientsFailed ?? 0}</div>
+              <div class="sync-summary-item"><strong>Since Date</strong>${escapeHtml(summary.sinceDate || '—')}</div>
+              <div class="sync-summary-item"><strong>Caspio</strong>${summary.skipCaspio ? 'Skipped' : 'Pushed'}</div>
+            </div>
+          </article>
+        `;
+      }).join('');
+    };
+
+    const stopFullPullPolling = () => {
+      if (fullPullTimer) {
+        clearTimeout(fullPullTimer);
+        fullPullTimer = null;
+      }
+    };
+
+    const finishFullPull = () => {
+      stopFullPullPolling();
+      runSyncButton.disabled = false;
+      runFullPullButton.disabled = false;
+    };
+
+    const pollFullPull = async (jobId) => {
+      const { response, data } = await fetchJson(`/admin/yardi-fhir-sync/jobs/${encodeURIComponent(jobId)}`);
+      if (!response.ok) {
+        syncOutput.textContent = 'Full pull status failed';
+        syncDetails.innerHTML = `<div class="error-banner">${escapeHtml(data.error || 'Job status request failed')}</div>`;
+        finishFullPull();
+        return;
+      }
+
+      const state = data.state || 'unknown';
+      if (state !== 'completed' && state !== 'failed') {
+        syncOutput.textContent = `Full pull ${state}... job ${jobId}`;
+        fullPullTimer = setTimeout(() => {
+          pollFullPull(jobId).catch((error) => {
+            syncOutput.textContent = 'Full pull status failed';
+            syncDetails.innerHTML = `<div class="error-banner">${escapeHtml(error.message)}</div>`;
+            finishFullPull();
+          });
+        }, 3000);
+        return;
+      }
+
+      syncOutput.textContent = state === 'completed' ? 'Full pull completed' : 'Full pull failed';
+      const failure = data.failedReason
+        ? `<div class="error-banner">${escapeHtml(data.failedReason)}</div>`
+        : '';
+      syncDetails.innerHTML = `
+        ${failure}
+        ${renderFullPullSummaries(data.returnValue)}
+        <details class="raw-json">
+          <summary>Raw JSON response</summary>
+          <pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>
+        </details>
+      `;
+      finishFullPull();
+    };
+
+    const runFullPull = async () => {
+      if (!syncSkipCaspio.checked) {
+        const confirmed = window.confirm('This writes every poll-target community into Caspio. Continue?');
+        if (!confirmed) return;
+      }
+
+      stopFullPullPolling();
+      runSyncButton.disabled = true;
+      runFullPullButton.disabled = true;
+      syncOutput.textContent = 'Queueing full pull...';
+      syncDetails.innerHTML = '';
+
+      const { response, data } = await fetchJson('/admin/yardi-fhir-sync/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          skipCaspio: syncSkipCaspio.checked,
+          skipService: syncSkipService.checked,
+        }),
+      });
+
+      if (!response.ok || !data.jobId) {
+        syncOutput.textContent = 'Full pull failed to start';
+        syncDetails.innerHTML = `<div class="error-banner">${escapeHtml(data.error || 'No job id returned')}</div>`;
+        finishFullPull();
+        return;
+      }
+
+      syncOutput.textContent = `Full pull queued... job ${data.jobId}`;
+      await pollFullPull(data.jobId);
     };
 
     const carePlanActionLabel = (patient) => {
@@ -958,6 +1079,15 @@ CUID: ${escapeHtml(patient.cuid || '—')}${detail ? `\n${escapeHtml(detail)}` :
         syncOutput.textContent = 'Sync failed';
         syncDetails.innerHTML = `<div class="error-banner">${escapeHtml(error.message)}</div>`;
         runSyncButton.disabled = false;
+        runFullPullButton.disabled = false;
+      });
+    });
+
+    runFullPullButton.addEventListener('click', () => {
+      runFullPull().catch((error) => {
+        syncOutput.textContent = 'Full pull failed';
+        syncDetails.innerHTML = `<div class="error-banner">${escapeHtml(error.message)}</div>`;
+        finishFullPull();
       });
     });
 

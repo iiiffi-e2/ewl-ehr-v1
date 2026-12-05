@@ -23,6 +23,7 @@ export type YardiFhirPollJobData = {
   communityId?: number;
   organizationId?: string;
   skipCaspio?: boolean;
+  skipService?: boolean;
 };
 
 export type YardiHl7PollJobData = Record<string, never>;
