@@ -1,7 +1,8 @@
-import type { AxiosInstance } from 'axios';
+import axios, { type AxiosInstance } from 'axios';
 
 import { createHttpClient } from '../../config/axios.js';
 import { env } from '../../config/env.js';
+import { logger } from '../../config/logger.js';
 
 import type { FhirBundle, FhirPatient, YardiFhirPatientBundle } from './yardiFhirTypes.js';
 
@@ -12,6 +13,7 @@ export class YardiFhirClient {
   private tokenExpiresAt = 0;
   private fhirHttp: AxiosInstance | null = null;
   private tokenRefreshPromise: Promise<void> | null = null;
+  private readonly unsupportedResources = new Set<string>();
 
   constructor(
     private readonly tokenUrl = env.YARDI_FHIR_TOKEN_URL,
@@ -47,9 +49,26 @@ export class YardiFhirClient {
   }
 
   async searchBundle(path: string, params: Record<string, string | number | undefined>): Promise<FhirBundle> {
+    const resourceName = fhirResourceName(path);
+    if (resourceName && this.unsupportedResources.has(resourceName)) {
+      return emptyFhirBundle();
+    }
+
     const http = await this.getAuthorizedClient();
-    const response = await http.get<FhirBundle>(path, { params: compactParams(params) });
-    return response.data;
+    try {
+      const response = await http.get<FhirBundle>(path, { params: compactParams(params) });
+      return response.data;
+    } catch (error) {
+      if (resourceName && isUnsupportedFhirResource(error)) {
+        this.unsupportedResources.add(resourceName);
+        logger.warn(
+          { resource: resourceName, path },
+          'yardi_fhir_resource_unsupported',
+        );
+        return emptyFhirBundle();
+      }
+      throw error;
+    }
   }
 
   async searchAllPages(
@@ -201,6 +220,27 @@ export class YardiFhirClient {
     this.tokenExpiresAt = now + expiresIn * 1000;
     this.fhirHttp = null;
   }
+}
+
+function emptyFhirBundle(): FhirBundle {
+  return { resourceType: 'Bundle', type: 'searchset', total: 0, entry: [] };
+}
+
+function fhirResourceName(path: string): string {
+  return path.replace(/^\//, '').split(/[/?]/)[0] ?? '';
+}
+
+export function isUnsupportedFhirResource(error: unknown): boolean {
+  if (!axios.isAxiosError(error) || error.response?.status !== 400) {
+    return false;
+  }
+  const data = error.response.data as { issue?: Array<{ diagnostics?: string }> } | undefined;
+  const issues = Array.isArray(data?.issue) ? data.issue : [];
+  return issues.some(
+    (issue) =>
+      typeof issue?.diagnostics === 'string' &&
+      issue.diagnostics.includes('Invalid Resource specified'),
+  );
 }
 
 function compactParams(

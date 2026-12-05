@@ -601,6 +601,26 @@ function getConditionTexts(bundle: FhirBundle): string[] {
   return values;
 }
 
+function getYardiPatientExtension(patient: FhirPatient | null, extensionId: string): string | undefined {
+  if (!patient || !Array.isArray(patient.extension)) return undefined;
+  for (const item of patient.extension) {
+    if (!item || typeof item !== 'object') continue;
+    const extension = item as { id?: string; url?: string; valueString?: string; valueDateTime?: string };
+    const url = typeof extension.url === 'string' ? extension.url : '';
+    const matches = extension.id === extensionId || url.endsWith(`/${extensionId}`);
+    if (!matches) continue;
+    const value =
+      typeof extension.valueString === 'string'
+        ? extension.valueString
+        : typeof extension.valueDateTime === 'string'
+          ? extension.valueDateTime
+          : '';
+    const trimmed = value.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
 export function mapYardiFhirBundleToDemographics(
   bundle: YardiFhirPatientBundle,
   overrides: Partial<CanonicalResidentDemographics> = {},
@@ -609,6 +629,12 @@ export function mapYardiFhirBundleToDemographics(
   const encounter = getLatestEncounter(bundle.encounterBundle);
   const location = parseEncounterLocation(encounter);
   const encounterPeriod = encounter?.period as { start?: string; end?: string } | undefined;
+  const roomNumber = location.roomNumber ?? getYardiPatientExtension(bundle.patient, 'patient-room');
+  const bed = location.bed ?? getYardiPatientExtension(bundle.patient, 'patient-bed');
+  const careLevel = getYardiPatientExtension(bundle.patient, 'patient-carelevel');
+  const admissionDate = getYardiPatientExtension(bundle.patient, 'patient-admission-date');
+  const onPrem =
+    location.onPrem ?? (typeof bundle.patient?.active === 'boolean' ? bundle.patient.active : undefined);
 
   return {
     externalResidentId: bundle.patientId,
@@ -624,16 +650,18 @@ export function mapYardiFhirBundleToDemographics(
       typeof bundle.patient?.birthDate === 'string' && bundle.patient.birthDate.length > 0
         ? `${bundle.patient.birthDate}T00:00:00.000Z`
         : null,
-    roomNumber: location.roomNumber ?? null,
-    bed: location.bed ?? null,
-    room: location.room ?? null,
-    productType: location.productType ?? null,
-    classification: location.productType ?? null,
-    onPrem: location.onPrem ?? null,
+    roomNumber: roomNumber ?? null,
+    bed: bed ?? null,
+    room: location.room ?? (roomNumber ? [roomNumber, bed].filter(Boolean).join(' ') : null),
+    productType: location.productType ?? careLevel ?? null,
+    classification: location.productType ?? careLevel ?? null,
+    onPrem: onPrem ?? null,
     onPremDate:
       location.onPrem === true && typeof encounterPeriod?.start === 'string'
         ? `${encounterPeriod.start.slice(0, 10)}T00:00:00.000Z`
-        : null,
+        : location.onPrem !== false && admissionDate
+          ? `${admissionDate.slice(0, 10)}T00:00:00.000Z`
+          : null,
     offPrem: location.offPrem ?? null,
     offPremDate:
       location.offPrem === true && typeof encounterPeriod?.start === 'string'

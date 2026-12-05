@@ -300,6 +300,48 @@ describe('yardiFhirDemographics', () => {
     ).toBe('EyeWatch Live TEST');
   });
 
+  it('reads room, bed, care level, and admission date from Patient extensions', () => {
+    const demographics = mapYardiFhirBundleToDemographics({
+      ...bundle,
+      patient: {
+        active: true,
+        extension: [
+          {
+            id: 'patient-room',
+            url: 'https://example.test/StructureDefinition/patient-room',
+            valueString: '117',
+          },
+          {
+            id: 'patient-bed',
+            url: 'https://example.test/StructureDefinition/patient-bed',
+            valueString: 'Single',
+          },
+          {
+            id: 'patient-carelevel',
+            url: 'https://example.test/StructureDefinition/patient-carelevel',
+            valueString: 'Assisted Living',
+          },
+          {
+            id: 'patient-admission-date',
+            url: 'https://example.test/StructureDefinition/patient-admission-date',
+            valueDateTime: '2025-05-30T00:00:00-05:00',
+          },
+        ],
+      },
+      encounterBundle: { entry: [] },
+    });
+
+    expect(demographics).toMatchObject({
+      roomNumber: '117',
+      bed: 'Single',
+      room: '117 Single',
+      productType: 'Assisted Living',
+      classification: 'Assisted Living',
+      onPrem: true,
+      onPremDate: '2025-05-30T00:00:00.000Z',
+    });
+  });
+
   it('parses room and bed from a two-part Yardi location display', () => {
     const demographics = mapYardiFhirBundleToDemographics({
       ...bundle,
