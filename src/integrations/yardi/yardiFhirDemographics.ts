@@ -14,6 +14,7 @@ type YardiCoverageBucket = 'medicare' | 'medicaid' | 'commercial';
 
 type ParsedYardiCoverage = YardiNormalizedCoverage & {
   bucket: YardiCoverageBucket;
+  partD?: boolean;
 };
 
 type CoverageClassEntry = {
@@ -379,16 +380,21 @@ function parseGovernmentCoverage(
   const payorLabel = payors
     .map((item) => (item as { display?: string }).display?.trim())
     .find((display) => display && containsIgnoreCase(display, label));
+  const partD = isMedicarePartDName(namedClass?.name);
+  const carrierName = partDCarrierName(namedClass?.value, classValues.policyNumber);
 
   return {
     bucket,
+    partD,
     name:
+      carrierName ??
       namedClass?.name ??
       payorLabel ??
       (bucket === 'medicare' ? 'Medicare' : 'Medicaid'),
     type: bucket === 'medicare' ? 'Medicare' : 'Medicaid',
     group: classValues.group ?? null,
     number:
+      (carrierName ? classValues.policyNumber : undefined) ??
       namedClass?.value ??
       classValues.policyNumber ??
       classValues.plan ??
@@ -396,6 +402,23 @@ function parseGovernmentCoverage(
       getFirstIdentifierValue(resource.identifier) ??
       null,
   };
+}
+
+function isMedicarePartDName(name: string | undefined): boolean {
+  return (
+    containsIgnoreCase(name, 'part d') ||
+    containsIgnoreCase(name, 'medicare d') ||
+    containsIgnoreCase(name, 'prescription drug')
+  );
+}
+
+function partDCarrierName(
+  planValue: string | undefined,
+  memberId: string | undefined,
+): string | undefined {
+  if (!planValue || !memberId || planValue === memberId) return undefined;
+  if (containsIgnoreCase(planValue, 'medicare')) return undefined;
+  return planValue;
 }
 
 function parseCommercialCoverage(
@@ -435,10 +458,14 @@ function parseFhirCoverage(
 }
 
 function isMedicarePartD(coverage: ParsedYardiCoverage): boolean {
+  return coverage.partD === true || isMedicarePartDName(coverage.name);
+}
+
+function isPartDCarrierCoverage(coverage: ParsedYardiCoverage): boolean {
   return (
-    containsIgnoreCase(coverage.name, 'part d') ||
-    containsIgnoreCase(coverage.name, 'medicare d') ||
-    containsIgnoreCase(coverage.name, 'prescription drug')
+    coverage.partD === true &&
+    !containsIgnoreCase(coverage.name, 'medicare') &&
+    !isMedicarePartDName(coverage.name)
   );
 }
 
@@ -465,7 +492,10 @@ function pickPrimaryMedicaidCoverage(
 }
 
 function getCaspioInsuranceDisplayName(coverage: ParsedYardiCoverage): string {
-  if (coverage.bucket === 'medicare') {
+  if (coverage.bucket === 'medicare' && !coverage.partD) {
+    return 'Medicare';
+  }
+  if (coverage.bucket === 'medicare' && containsIgnoreCase(coverage.name, 'medicare')) {
     return 'Medicare';
   }
   return coverage.name;
@@ -492,9 +522,13 @@ export function assignYardiInsuranceSlots(coverages: ParsedYardiCoverage[]): {
   const commercialCoverages = coverages.filter((coverage) => coverage.bucket === 'commercial');
   const medicarePrimary = pickPrimaryMedicareCoverage(coverages);
   if (medicarePrimary) {
+    const partDSecondary = coverages.find(
+      (coverage) => coverage !== medicarePrimary && isPartDCarrierCoverage(coverage),
+    );
+    const secondary = partDSecondary ?? commercialCoverages[0];
     return {
       slot1: toNormalizedInsurance(medicarePrimary),
-      slot2: commercialCoverages[0] ? toNormalizedInsurance(commercialCoverages[0]) : null,
+      slot2: secondary ? toNormalizedInsurance(secondary) : null,
     };
   }
 

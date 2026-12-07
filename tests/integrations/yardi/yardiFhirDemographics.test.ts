@@ -165,6 +165,118 @@ describe('yardiFhirDemographics', () => {
     });
   });
 
+  it('stores a Part D carrier name as primary insurance and the ID Number as the member id', () => {
+    const partDOnlyBundle: YardiFhirPatientBundle = {
+      ...bundle,
+      patientId: '456795-2',
+      patient: {
+        name: [{ given: ['Alvin'], family: 'Niblett' }],
+      },
+      coverageBundle: {
+        resourceType: 'Bundle',
+        entry: [
+          {
+            resource: {
+              resourceType: 'Coverage',
+              id: '456795-2-D',
+              subscriberId: '456795',
+              payor: [{ display: 'Alvin Niblett', reference: 'Patient/456795-2' }],
+              class: [
+                {
+                  type: { coding: [{ code: 'plan' }] },
+                  value: 'Humana',
+                  name: 'Prescription drug / Medicare D plan',
+                },
+                {
+                  type: { coding: [{ code: 'plan' }] },
+                  value: 'H51384533',
+                  name: 'ID Number',
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    expect(getYardiCoverageNames(partDOnlyBundle)).toEqual(['Humana']);
+    expect(getYardiNormalizedCoverages(partDOnlyBundle)).toMatchObject({
+      slot1: {
+        name: 'Humana',
+        number: 'H51384533',
+        type: 'Medicare',
+        group: null,
+      },
+      slot2: null,
+    });
+  });
+
+  it('stores Medicare A/B as primary and a Part D carrier as secondary', () => {
+    const medicareAndPartDBundle: YardiFhirPatientBundle = {
+      ...bundle,
+      patientId: '473642-2',
+      patient: {
+        name: [{ given: ['Patricia'], family: 'Lunn' }],
+      },
+      coverageBundle: {
+        resourceType: 'Bundle',
+        entry: [
+          {
+            resource: {
+              resourceType: 'Coverage',
+              id: '473642-2-A',
+              subscriberId: '473642',
+              payor: [{ display: 'Patricia Lunn', reference: 'Patient/473642-2' }],
+              class: [
+                {
+                  type: { coding: [{ code: 'plan' }] },
+                  value: '1A89E62WT31',
+                  name: 'Medicare A/B Number',
+                },
+              ],
+            },
+          },
+          {
+            resource: {
+              resourceType: 'Coverage',
+              id: '473642-2-D',
+              subscriberId: '473642',
+              payor: [{ display: 'Patricia Lunn', reference: 'Patient/473642-2' }],
+              class: [
+                {
+                  type: { coding: [{ code: 'plan' }] },
+                  value: 'BLUE CROSS',
+                  name: 'Prescription drug / Medicare D plan',
+                },
+                {
+                  type: { coding: [{ code: 'plan' }] },
+                  value: 'XCM92003905601',
+                  name: 'ID Number',
+                },
+              ],
+            },
+          },
+        ],
+      },
+    };
+
+    expect(getYardiCoverageNames(medicareAndPartDBundle)).toEqual(['Medicare', 'BLUE CROSS']);
+    expect(getYardiNormalizedCoverages(medicareAndPartDBundle)).toMatchObject({
+      slot1: {
+        name: 'Medicare',
+        number: '1A89E62WT31',
+        type: 'Medicare',
+        group: null,
+      },
+      slot2: {
+        name: 'BLUE CROSS',
+        number: 'XCM92003905601',
+        type: 'Medicare',
+        group: null,
+      },
+    });
+  });
+
   it('uses Medicaid as primary when Medicare is absent', () => {
     const medicaidBundle: YardiFhirPatientBundle = {
       ...bundle,
