@@ -88,13 +88,13 @@ describe('yardiHl7Parties', () => {
     ].join('\r');
 
     expect(parseYardiHl7Diagnoses(hl7)).toEqual([
-      'J44.9 Chronic obstructive pulmonary disease, unspecified',
+      'J44.9 Chronic obstructive pulmonary disease',
       'E11 Type 2 diabetes mellitus',
       'I10 Essential (primary) hypertension',
     ]);
     expect(mapYardiHl7PartyFields(hl7)).toEqual({
       Diagnosis1:
-        'J44.9 Chronic obstructive pulmonary disease, unspecified; E11 Type 2 diabetes mellitus; I10 Essential (primary) hypertension',
+        'J44.9 Chronic obstructive pulmonary disease, E11 Type 2 diabetes mellitus, I10 Essential (primary) hypertension',
     });
   });
 

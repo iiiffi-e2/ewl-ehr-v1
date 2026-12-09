@@ -48,9 +48,9 @@ A03, A21, and A22 require an existing patient. A missing patient is recorded as 
 
 ### Patient fields on an HL7 write
 
-From HL7 alone: PatientNumber, first name, last name, date of birth, room number, CUID, and community name. The patient address, city, state, and zip are copied from the Caspio community row. When the message includes them, the first two `NK1` segments fill the two family contacts, the first two `IN1` segments fill the two insurance slots, and every `DG1` diagnosis is joined into `Diagnosis1`. A message without those segments leaves the existing Caspio values unchanged.
+From HL7 alone: PatientNumber, first name, last name, date of birth, room number, CUID, and community name. The patient address, city, state, and zip are copied from the Caspio community row. When the message includes them, the first two `NK1` segments fill the two family contacts, the first two `IN1` segments fill the two insurance slots, and every `DG1` diagnosis is written as `code diagnosis` and joined into `Diagnosis1` with commas. A message without those segments leaves the existing Caspio values unchanged.
 
-When a FHIR bundle is attached, the same field set as the FHIR patient sync is used (address, phone, two insurance slots, two family contacts, two diagnoses, apartment number). Move-in is the only HL7 path that also writes move-in date, service start, and on-prem from the event. Updates strip those presence flags so an A02, A05, A08, or A60 does not overwrite leave or move-in state from the FHIR encounter.
+When a FHIR bundle is attached, the same field set as the FHIR patient sync is used (address, phone, two insurance slots, two family contacts, every active diagnosis in `Diagnosis1`, apartment number). Move-in is the only HL7 path that also writes move-in date, service start, and on-prem from the event. Updates strip those presence flags so an A02, A05, A08, or A60 does not overwrite leave or move-in state from the FHIR encounter.
 
 ### Triggers we store and do not act on
 
@@ -84,7 +84,7 @@ The scheduled FHIR poll does **not** open the generic classification service row
 
 ### Caspio patient fields from FHIR
 
-PatientNumber, name, date of birth, room and apartment number, address, phone, primary and secondary insurance (name, number, group, type), two family contacts (name, relationship, phone, email, address), Diagnosis1 and Diagnosis2, move-in date, on-prem / off-prem and their dates, CUID, and community name.
+PatientNumber, name, date of birth, room and apartment number, address, phone, primary and secondary insurance (name, number, group, type), two family contacts (name, relationship, phone, email, address), Diagnosis1 (every active condition as `code diagnosis`, comma-separated; Diagnosis2 is cleared), move-in date, on-prem / off-prem and their dates, CUID, and community name.
 
 Upsert key for the patient on this path is PatientNumber.
 

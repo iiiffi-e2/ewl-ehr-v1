@@ -1,3 +1,5 @@
+import { omitUnspecifiedQualifier } from './yardiFhirDemographics.js';
+
 export type YardiHl7Contact = {
   name?: string;
   relationship?: string;
@@ -99,9 +101,9 @@ function insuranceType(value: string | undefined): string | undefined {
 function parseDiagnosis(segment: string): string | undefined {
   const coded = field(segment, 3);
   const code = component(coded, 0);
-  const name = component(coded, 1);
+  const name = omitUnspecifiedQualifier(component(coded, 1) ?? '');
   if (code && name) return `${code} ${name}`;
-  return name ?? code;
+  return name || code;
 }
 
 function parseInsurance(segment: string): YardiHl7Insurance | undefined {
@@ -192,7 +194,7 @@ export function mapYardiHl7PartyFields(hl7: string | undefined): Record<string, 
   assignInsurance(record, insurances[1], 2);
   const diagnoses = parseYardiHl7Diagnoses(hl7);
   if (diagnoses.length > 0) {
-    record.Diagnosis1 = diagnoses.join('; ');
+    record.Diagnosis1 = diagnoses.join(', ');
   }
   return record;
 }

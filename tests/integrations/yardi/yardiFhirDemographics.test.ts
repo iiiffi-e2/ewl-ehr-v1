@@ -1,5 +1,6 @@
 import {
   extractYardiCommunityNameFromPatient,
+  formatYardiDiagnosisList,
   getYardiConditionTexts,
   getYardiCoverageNames,
   getYardiNormalizedCoverages,
@@ -8,6 +9,18 @@ import {
   mapYardiFhirBundleToDemographics,
 } from '../../../src/integrations/yardi/yardiFhirDemographics.js';
 import type { YardiFhirPatientBundle } from '../../../src/integrations/yardi/yardiFhirTypes.js';
+
+function condition(code: string, text: string) {
+  return {
+    resource: {
+      resourceType: 'Condition',
+      code: {
+        coding: [{ system: 'http://hl7.org/fhir/sid/icd-10-cm', code }],
+        text,
+      },
+    },
+  };
+}
 
 describe('yardiFhirDemographics', () => {
   const bundle: YardiFhirPatientBundle = {
@@ -76,6 +89,34 @@ describe('yardiFhirDemographics', () => {
   it('extracts coverage and condition helper values', () => {
     expect(getYardiCoverageNames(bundle)).toEqual(['Medicare']);
     expect(getYardiConditionTexts(bundle)).toEqual(['Hypertension']);
+  });
+
+  it('joins every active condition code and name into Diagnosis1', () => {
+    const conditions: YardiFhirPatientBundle = {
+      ...bundle,
+      conditionBundle: {
+        resourceType: 'Bundle',
+        entry: [
+          condition('J44.9', 'Chronic obstructive pulmonary disease, unspecified'),
+          condition('I10', 'Essential (primary) hypertension'),
+          condition('K21', 'Gastro-esophageal reflux disease'),
+          condition('E78.5', 'Hyperlipidemia, unspecified'),
+          condition('G62.9', 'Polyneuropathy, unspecified'),
+        ],
+      },
+    };
+
+    const labels = getYardiConditionTexts(conditions);
+    expect(labels).toEqual([
+      'J44.9 Chronic obstructive pulmonary disease',
+      'I10 Essential (primary) hypertension',
+      'K21 Gastro-esophageal reflux disease',
+      'E78.5 Hyperlipidemia',
+      'G62.9 Polyneuropathy',
+    ]);
+    expect(formatYardiDiagnosisList(labels)).toBe(
+      'J44.9 Chronic obstructive pulmonary disease, I10 Essential (primary) hypertension, K21 Gastro-esophageal reflux disease, E78.5 Hyperlipidemia, G62.9 Polyneuropathy',
+    );
   });
 
   it('assigns Medicare primary and commercial secondary from Yardi Coverage buckets', () => {

@@ -622,17 +622,64 @@ function formatFhirAddress(address: unknown): string | undefined {
   return parts.length > 0 ? parts.join(', ') : undefined;
 }
 
+type FhirCoding = {
+  system?: string;
+  code?: string;
+  display?: string;
+};
+
+/** Drops the ICD "unspecified" qualifier, including a preceding comma. */
+export function omitUnspecifiedQualifier(value: string): string {
+  return value
+    .replace(/,?\s*\bunspecified\b\.?/gi, '')
+    .replace(/\s+,/g, ',')
+    .replace(/,\s*,/g, ',')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,\s]+|[,\s]+$/g, '')
+    .trim();
+}
+
+function conditionLabel(resource: Record<string, unknown>): string | undefined {
+  const concept = resource.code;
+  if (!concept || typeof concept !== 'object') return undefined;
+
+  const record = concept as { text?: string; coding?: FhirCoding[] };
+  const text = typeof record.text === 'string' ? record.text.trim() : '';
+  const codings = Array.isArray(record.coding) ? record.coding : [];
+  const withCode = codings.filter(
+    (coding): coding is FhirCoding & { code: string } =>
+      typeof coding?.code === 'string' && coding.code.trim().length > 0,
+  );
+  const selected =
+    withCode.find(
+      (coding) =>
+        typeof coding.system === 'string' && coding.system.toLowerCase().includes('icd-10'),
+    ) ?? withCode[0];
+  const code = selected?.code.trim() ?? '';
+  const rawDisplay = text || (typeof selected?.display === 'string' ? selected.display.trim() : '');
+  const display = omitUnspecifiedQualifier(rawDisplay);
+
+  if (code && display) {
+    return display.toLowerCase().startsWith(code.toLowerCase()) ? display : `${code} ${display}`;
+  }
+  return display || code || undefined;
+}
+
 function getConditionTexts(bundle: FhirBundle): string[] {
   const values: string[] = [];
   for (const entry of bundle.entry ?? []) {
     const resource = entry.resource;
     if (resource?.resourceType !== 'Condition') continue;
-    const code = resource.code as { text?: string } | undefined;
-    if (typeof code?.text === 'string' && code.text.trim().length > 0) {
-      values.push(code.text.trim());
-    }
+    const label = conditionLabel(resource);
+    if (label) values.push(label);
   }
   return values;
+}
+
+/** Caspio Diagnosis1: `CODE diagnosis, CODE diagnosis`. */
+export function formatYardiDiagnosisList(diagnoses: string[]): string | undefined {
+  const values = diagnoses.map((diagnosis) => diagnosis.trim()).filter((diagnosis) => diagnosis.length > 0);
+  return values.length > 0 ? values.join(', ') : undefined;
 }
 
 function getYardiPatientExtension(patient: FhirPatient | null, extensionId: string): string | undefined {

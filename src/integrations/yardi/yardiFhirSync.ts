@@ -17,6 +17,7 @@ import { syncYardiCarePlanServiceForPatient } from './yardiCarePlanService.js';
 import { YardiFhirClient } from './yardiFhirClient.js';
 import {
   extractYardiCommunityNameFromPatient,
+  formatYardiDiagnosisList,
   getYardiConditionTexts,
   getYardiCoverageNames,
   getYardiNormalizedCoverages,
@@ -504,8 +505,8 @@ export async function buildYardiFhirCaspioRecords(
     FamilyContact2Number: contact2?.phone,
     FamilyContact2Email: contact2?.email,
     FamilyContact2Address: contact2?.address,
-    Diagnosis1: conditions[0] ?? undefined,
-    Diagnosis2: conditions[1] ?? undefined,
+    Diagnosis1: formatYardiDiagnosisList(conditions),
+    Diagnosis2: conditions.length > 0 ? '' : undefined,
     Move_in_Date: formatCaspioDate(bundle.demographics.onPremDate),
     On_Prem: bundle.demographics.onPrem ?? undefined,
     On_Prem_Date: formatCaspioDate(bundle.demographics.onPremDate),
