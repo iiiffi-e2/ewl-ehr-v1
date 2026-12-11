@@ -5,6 +5,7 @@ import { logger } from '../../config/logger.js';
 import {
   caspioRequestWithRetry,
   findByPatientNumber,
+  updateRecordById,
   upsertByFields,
 } from './caspioClient.js';
 import { getCommunityEnrichment } from './caspioCommunityEnrichment.js';
@@ -22,6 +23,7 @@ import type { AlisPayload } from '../alis/types.js';
 
 type PushToCaspioOptions = {
   skipServiceUpsert?: boolean;
+  skipCommunityUpsert?: boolean;
 };
 
 function classificationForServiceLineFromPayload(payload: AlisPayload): string {
@@ -95,7 +97,7 @@ export async function pushToCaspio(
       Sector: mappedCommunity.Sector ?? enrichment.Sector,
     };
 
-    if (communityRecord.CommunityID) {
+    if (communityRecord.CommunityID && !options.skipCommunityUpsert) {
       try {
         await caspioRequestWithRetry(() =>
           upsertByFields(
@@ -138,13 +140,23 @@ export async function pushToCaspio(
       patientRecord.PatientNumber = residentId;
     }
 
-    const result = await caspioRequestWithRetry(() =>
-      upsertByFields(
-        env.CASPIO_TABLE_NAME,
-        [{ field: 'PatientNumber', value: patientRecord.PatientNumber! }],
-        patientRecord as Record<string, unknown>,
-      ),
-    );
+    const existingPatientId = existingPatient.found ? existingPatient.id : undefined;
+    const result = existingPatientId
+      ? await caspioRequestWithRetry(async () => {
+          await updateRecordById(
+            env.CASPIO_TABLE_NAME,
+            existingPatientId,
+            patientRecord as Record<string, unknown>,
+          );
+          return { action: 'update' as const, id: existingPatientId };
+        })
+      : await caspioRequestWithRetry(() =>
+          upsertByFields(
+            env.CASPIO_TABLE_NAME,
+            [{ field: 'PatientNumber', value: patientRecord.PatientNumber! }],
+            patientRecord as Record<string, unknown>,
+          ),
+        );
 
     if (!options.skipServiceUpsert) {
       const serviceType = classificationForServiceLineFromPayload(payload);

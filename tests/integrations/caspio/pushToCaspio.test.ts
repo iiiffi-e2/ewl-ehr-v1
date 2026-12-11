@@ -1,10 +1,12 @@
 const upsertByFieldsMock = jest.fn();
+const updateRecordByIdMock = jest.fn();
 const findByPatientNumberMock = jest.fn();
 const caspioRequestWithRetryMock = jest.fn(async (operation: () => Promise<unknown>) => operation());
 const getCommunityEnrichmentMock = jest.fn();
 
 jest.mock('../../../src/integrations/caspio/caspioClient.js', () => ({
   upsertByFields: upsertByFieldsMock,
+  updateRecordById: updateRecordByIdMock,
   findByPatientNumber: findByPatientNumberMock,
   caspioRequestWithRetry: caspioRequestWithRetryMock,
 }));
@@ -85,7 +87,42 @@ describe('pushToCaspio new-table routing', () => {
       CommunityName: 'Sunset Manor',
     });
     upsertByFieldsMock.mockResolvedValue({ action: 'update', id: 'id-1' });
+    updateRecordByIdMock.mockResolvedValue({ data: {} });
     findByPatientNumberMock.mockResolvedValue({ found: false });
+  });
+
+  it('updates an existing patient instead of inserting when PatientNumber is already in Caspio', async () => {
+    findByPatientNumberMock.mockResolvedValue({
+      found: true,
+      id: '2990',
+      raw: { PatientNumber: '12345', PatientAddress: '400 Stored St' },
+    });
+
+    const result = await pushToCaspio(buildPayload(), {
+      skipServiceUpsert: true,
+      skipCommunityUpsert: true,
+    });
+
+    expect(result).toEqual({ action: 'update', id: '2990' });
+    expect(updateRecordByIdMock).toHaveBeenCalledWith(
+      'CarePatientTable_API',
+      '2990',
+      expect.objectContaining({
+        PatientNumber: '12345',
+        FirstName: 'John',
+        PatientAddress: '400 Stored St',
+      }),
+    );
+    expect(upsertByFieldsMock).not.toHaveBeenCalledWith(
+      'CarePatientTable_API',
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(upsertByFieldsMock).not.toHaveBeenCalledWith(
+      'CommunityTable_API',
+      expect.anything(),
+      expect.anything(),
+    );
   });
 
   it('resolves community CUID and uses it in patient/service writes', async () => {
@@ -255,13 +292,13 @@ describe('pushToCaspio new-table routing', () => {
         PatientAddressZip: '32502',
       },
     });
-    upsertByFieldsMock.mockClear();
+    updateRecordByIdMock.mockClear();
 
     await pushToCaspio(payload, { skipServiceUpsert: true });
 
-    expect(upsertByFieldsMock).toHaveBeenCalledWith(
+    expect(updateRecordByIdMock).toHaveBeenCalledWith(
       'CarePatientTable_API',
-      [{ field: 'PatientNumber', value: '12345' }],
+      'patient-1',
       expect.objectContaining({
         PatientAddress: '400 Stored St',
         PatientAddressZip: '32502',
