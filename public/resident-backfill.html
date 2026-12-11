@@ -115,6 +115,20 @@
       font-size: 12px;
       margin-top: 8px;
     }
+
+    .check {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      color: #c9d1d9;
+      font-size: 14px;
+      margin-bottom: 12px;
+    }
+
+    .check input {
+      width: auto;
+      margin: 2px 0 0;
+    }
   </style>
 </head>
 <body>
@@ -136,6 +150,10 @@
             <input id="communityId" name="communityId" placeholder="e.g. 934" required>
           </div>
         </div>
+        <label class="check" for="includeServiceUpdates">
+          <input id="includeServiceUpdates" name="includeServiceUpdates" type="checkbox">
+          <span>Update the service table when the service or room has changed. The new row starts on the open room assignment date, and a room change follows the current room-change workflow.</span>
+        </label>
         <button type="submit">Start Backfill</button>
         <button type="button" class="secondary" id="checkStatusButton" disabled>Check Status</button>
         <div class="muted">Status is fixed to CurrentResident.</div>
@@ -200,6 +218,7 @@
       const companyKey = document.getElementById('companyKey').value.trim();
       const communityIdValue = document.getElementById('communityId').value.trim();
       const communityId = Number(communityIdValue);
+      const includeServiceUpdates = document.getElementById('includeServiceUpdates').checked;
 
       if (!companyKey || !communityIdValue || Number.isNaN(communityId)) {
         render('Please provide a valid companyKey and numeric communityId.');
@@ -212,7 +231,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ companyKey, communityId }),
+        body: JSON.stringify({ companyKey, communityId, includeServiceUpdates }),
       });
 
       const data = await response.json().catch(() => ({}));

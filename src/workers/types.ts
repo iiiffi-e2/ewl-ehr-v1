@@ -13,4 +13,5 @@ export type ResidentBackfillJobData = {
   communityId: number;
   status: string;
   pageSize?: number;
+  includeServiceUpdates?: boolean;
 };

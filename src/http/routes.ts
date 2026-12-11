@@ -452,6 +452,8 @@ router.post('/admin/backfill-residents/run', authAdmin, async (req, res) => {
       });
     }
 
+    const includeServiceUpdates =
+      req.body?.includeServiceUpdates === true || req.body?.includeServiceUpdates === 'true';
     const normalizedCompanyKey = companyKey.trim();
     const normalizedCommunityId = Number(communityId);
 
@@ -494,6 +496,7 @@ router.post('/admin/backfill-residents/run', authAdmin, async (req, res) => {
         companyKey: normalizedCompanyKey,
         communityId: normalizedCommunityId,
         status: 'CurrentResident',
+        includeServiceUpdates,
       },
       {
         jobId,
@@ -505,6 +508,7 @@ router.post('/admin/backfill-residents/run', authAdmin, async (req, res) => {
         jobId: job.id,
         companyKey: normalizedCompanyKey,
         communityId: normalizedCommunityId,
+        includeServiceUpdates,
       },
       'admin_backfill_residents_queued',
     );
@@ -514,6 +518,7 @@ router.post('/admin/backfill-residents/run', authAdmin, async (req, res) => {
       jobId: job.id,
       queue: RESIDENT_BACKFILL_QUEUE,
       status: 'CurrentResident',
+      includeServiceUpdates,
       timestamp: new Date().toISOString(),
     });
   } catch (error) {

@@ -2321,6 +2321,290 @@ async function handleLeaveEndEvent(
   );
 }
 
+export type ServiceSnapshotResult = 'unchanged' | 'service_changed' | 'room_changed' | 'created' | 'skipped';
+
+type SnapshotRoom = {
+  roomNumber?: string;
+  startDate?: string;
+  isPrimary: boolean;
+  endDate: unknown;
+};
+
+function assignmentIsOpen(endDate: unknown): boolean {
+  if (!hasMeaningfulCaspioDate(endDate)) return true;
+  if (typeof endDate === 'string' && isDefaultEndDateValue(endDate)) return true;
+  return false;
+}
+
+function readSnapshotRooms(value: unknown): SnapshotRoom[] {
+  if (!Array.isArray(value)) return [];
+  const rooms: SnapshotRoom[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    rooms.push({
+      roomNumber: normalizeRoomIdentifier(
+        extractStringValue(record, ['RoomNumber', 'roomNumber', 'Room', 'room']),
+      ),
+      startDate: extractStringValue(record, [
+        'StartDate',
+        'startDate',
+        'AssignmentDate',
+        'assignmentDate',
+      ]),
+      isPrimary:
+        record.IsPrimary === true ||
+        record.isPrimary === true ||
+        record.IsPrimary === 'true' ||
+        record.isPrimary === 'true',
+      endDate: record.EndDate ?? record.endDate,
+    });
+  }
+  return rooms;
+}
+
+function selectCurrentRoom(payload: AlisPayload): { roomNumber?: string; startDate?: string } | undefined {
+  const assignments = readSnapshotRooms(payload.data.roomAssignments);
+  const resident = payload.data.resident as Record<string, unknown>;
+  const residentRooms = readSnapshotRooms(resident.Rooms ?? resident.rooms);
+  const candidates = assignments.length > 0 ? assignments : residentRooms;
+  const open = candidates.filter(
+    (row) => assignmentIsOpen(row.endDate) && row.roomNumber && row.startDate,
+  );
+  const current = open.find((row) => row.isPrimary) ?? open[0];
+  if (!current) return undefined;
+  return { roomNumber: current.roomNumber, startDate: current.startDate };
+}
+
+function classificationFromPayload(payload: AlisPayload): string | undefined {
+  const resident = payload.data.resident as Record<string, unknown>;
+  const basicInfo = payload.data.basicInfo as Record<string, unknown>;
+  return (
+    extractStringValue(resident, ['Classification', 'classification']) ??
+    extractStringValue(basicInfo, ['Classification', 'classification'])
+  );
+}
+
+function carriedServiceType(
+  rows: Array<{ record: { ServiceType?: string } }>,
+): string | undefined {
+  for (const row of rows) {
+    const serviceType = row.record.ServiceType;
+    if (
+      serviceType &&
+      normalizeServiceType(serviceType) !== normalizeServiceType(ROOM_VACANCY_SERVICE_TYPE)
+    ) {
+      return serviceType;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Compare the resident's current ALIS room and classification with open Caspio service rows.
+ * Write only when the service type or room changed. The new row's StartDate is the open
+ * room assignment start date. A room change follows the same close / Vacant / open sequence
+ * as a live `resident.room_changed` event.
+ */
+export async function reconcileResidentServiceSnapshot(params: {
+  companyId: number;
+  residentId: number;
+  communityId: number;
+  payload: AlisPayload;
+}): Promise<ServiceSnapshotResult> {
+  const patientNumber = String(params.residentId);
+  const currentRoom = selectCurrentRoom(params.payload);
+  const startDate = currentRoom?.startDate;
+  const roomNumber = currentRoom?.roomNumber;
+  if (!startDate || !roomNumber) {
+    logger.info(
+      {
+        residentId: params.residentId,
+        communityId: params.communityId,
+        hasStartDate: Boolean(startDate),
+        hasRoomNumber: Boolean(roomNumber),
+      },
+      'backfill_service_skipped_missing_room_start',
+    );
+    return 'skipped';
+  }
+
+  const community = params.payload.data.community as Record<string, unknown> | null | undefined;
+  const communityName = normalizeCommunityName(
+    extractStringValue(community ?? undefined, ['CommunityName', 'communityName']),
+  );
+  const boundaryDate = normalizeScenarioDateTime(startDate, undefined, communityName);
+  const enrichment = await getCommunityEnrichment(params.communityId, roomNumber, communityName);
+  const destinationCuid = enrichment.CUID;
+  if (!destinationCuid) {
+    logger.info(
+      {
+        residentId: params.residentId,
+        communityId: params.communityId,
+        roomNumber,
+      },
+      'backfill_service_skipped_missing_cuid',
+    );
+    return 'skipped';
+  }
+
+  const classification = classificationFromPayload(params.payload);
+  const openRows = (await listOpenServiceRowsForPatient({ patientNumber })).filter((row) =>
+    isOpenServiceRow(row.record.EndDate),
+  );
+  const destinationRows = openRows.filter((row) => {
+    const rowCuid = readServiceRowCuid(row.record);
+    const rowRoom = readServiceRowRoom(row.record);
+    return rowCuid === destinationCuid || (!rowCuid && rowRoom === roomNumber);
+  });
+  const leftBehind: Array<{ cuid: string; roomNumber?: string }> = [];
+  const seenLeftBehind = new Set<string>();
+  for (const row of openRows) {
+    if (destinationRows.includes(row)) continue;
+    const rowCuid = readServiceRowCuid(row.record);
+    const rowRoom = readServiceRowRoom(row.record);
+    let cuid = rowCuid;
+    if (!cuid && rowRoom) {
+      cuid = await resolveCuidForCommunityRoom(params.communityId, rowRoom, communityName);
+    }
+    if (!cuid || cuid === destinationCuid || seenLeftBehind.has(cuid)) continue;
+    seenLeftBehind.add(cuid);
+    leftBehind.push({ cuid, roomNumber: rowRoom });
+  }
+
+  const incomingServiceType =
+    classification ??
+    carriedServiceType(destinationRows.length > 0 ? destinationRows : openRows) ??
+    SERVICE_LINE_UNASSIGNED_CLASSIFICATION;
+  const eventMessageId = `backfill-${params.residentId}`;
+  const eventType = 'backfill.service';
+
+  if (leftBehind.length > 0) {
+    for (const oldRoom of leftBehind) {
+      const oldEnrichment = oldRoom.roomNumber
+        ? await getCommunityEnrichment(params.communityId, oldRoom.roomNumber, communityName)
+        : undefined;
+      await closeLatestServiceRow({
+        companyId: params.companyId,
+        patientNumber,
+        cuid: oldRoom.cuid,
+        endDate: boundaryDate,
+        eventMessageId,
+        eventType,
+        residentId: params.residentId,
+        communityId: params.communityId,
+        source: 'backfill_room_transfer_close_old',
+      });
+      await ensureOpenRoomVacant({
+        cuid: oldRoom.cuid,
+        communityName: oldEnrichment?.CommunityName ?? communityName,
+        communityGroup: oldEnrichment?.CommunityGroup ?? enrichment.CommunityGroup,
+        roomNumber: oldRoom.roomNumber,
+        startDate: boundaryDate,
+        eventMessageId,
+        eventType,
+        residentId: params.residentId,
+        communityId: params.communityId,
+        source: 'backfill_room_transfer_old_room_vacant',
+      });
+    }
+
+    const destinationAlreadyOpen = destinationRows.some(
+      (row) => normalizeServiceType(row.record.ServiceType) === normalizeServiceType(incomingServiceType),
+    );
+    if (!destinationAlreadyOpen) {
+      for (const row of destinationRows) {
+        await updateRecordById(env.CASPIO_SERVICE_TABLE_NAME, row.id, { EndDate: boundaryDate });
+      }
+      await createServiceRow({
+        patientNumber,
+        cuid: destinationCuid,
+        communityName: enrichment.CommunityName ?? communityName,
+        communityGroup: enrichment.CommunityGroup,
+        roomNumber,
+        serviceType: incomingServiceType,
+        startDate: boundaryDate,
+        eventMessageId,
+        eventType,
+        residentId: params.residentId,
+        communityId: params.communityId,
+        source: 'backfill_room_transfer_new_room',
+      });
+    }
+    await closeOpenVacantServiceRowForCuid({
+      cuid: destinationCuid,
+      endDate: boundaryDate,
+      eventMessageId,
+      eventType,
+      residentId: params.residentId,
+      communityId: params.communityId,
+      source: 'backfill_room_transfer_destination_vacant',
+    });
+    return 'room_changed';
+  }
+
+  const matchingDestination = destinationRows.some(
+    (row) => normalizeServiceType(row.record.ServiceType) === normalizeServiceType(incomingServiceType),
+  );
+  if (matchingDestination || (!classification && destinationRows.length > 0)) {
+    return 'unchanged';
+  }
+
+  if (destinationRows.length > 0) {
+    await closeLatestServiceRow({
+      companyId: params.companyId,
+      patientNumber,
+      cuid: destinationCuid,
+      endDate: boundaryDate,
+      eventMessageId,
+      eventType,
+      residentId: params.residentId,
+      communityId: params.communityId,
+      source: 'backfill_service_change_close',
+    });
+    await createServiceRow({
+      patientNumber,
+      cuid: destinationCuid,
+      communityName: enrichment.CommunityName ?? communityName,
+      communityGroup: enrichment.CommunityGroup,
+      roomNumber,
+      serviceType: incomingServiceType,
+      startDate: boundaryDate,
+      eventMessageId,
+      eventType,
+      residentId: params.residentId,
+      communityId: params.communityId,
+      source: 'backfill_service_change_open',
+    });
+    return 'service_changed';
+  }
+
+  await createServiceRow({
+    patientNumber,
+    cuid: destinationCuid,
+    communityName: enrichment.CommunityName ?? communityName,
+    communityGroup: enrichment.CommunityGroup,
+    roomNumber,
+    serviceType: incomingServiceType,
+    startDate: boundaryDate,
+    eventMessageId,
+    eventType,
+    residentId: params.residentId,
+    communityId: params.communityId,
+    source: 'backfill_service_create',
+  });
+  await closeOpenVacantServiceRowForCuid({
+    cuid: destinationCuid,
+    endDate: boundaryDate,
+    eventMessageId,
+    eventType,
+    residentId: params.residentId,
+    communityId: params.communityId,
+    source: 'backfill_service_create_close_vacant',
+  });
+  return 'created';
+}
+
 /**
  * Main event handler - routes events by EventType
  */

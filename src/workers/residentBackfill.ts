@@ -8,6 +8,7 @@ import {
   fetchAllResidentData,
   resolveAlisCredentials,
 } from '../integrations/alisClient.js';
+import { reconcileResidentServiceSnapshot } from '../integrations/caspio/eventOrchestrator.js';
 import { pushToCaspio } from '../integrations/caspio/pushToCaspio.js';
 import type { AlisPayload } from '../integrations/alis/types.js';
 
@@ -21,6 +22,11 @@ type BackfillSummary = {
   failed: number;
   skipped: number;
   pageSize: number;
+  includeServiceUpdates: boolean;
+  serviceWrites: number;
+  serviceUnchanged: number;
+  serviceSkipped: number;
+  serviceFailed: number;
   failedResidents: Array<{ residentId: number; error: string }>;
 };
 
@@ -62,7 +68,7 @@ export function startResidentBackfillWorker(): Worker<ResidentBackfillJobData> {
 }
 
 async function processJob(job: Job<ResidentBackfillJobData>): Promise<BackfillSummary> {
-  const { companyKey, communityId, status, pageSize } = job.data;
+  const { companyKey, communityId, status, pageSize, includeServiceUpdates } = job.data;
 
   logger.info(
     { jobId: job.id, companyKey, communityId, status },
@@ -91,6 +97,11 @@ async function processJob(job: Job<ResidentBackfillJobData>): Promise<BackfillSu
     failed: 0,
     skipped: 0,
     pageSize: Number.isFinite(pageSize) && pageSize ? pageSize : 100,
+    includeServiceUpdates: includeServiceUpdates === true,
+    serviceWrites: 0,
+    serviceUnchanged: 0,
+    serviceSkipped: 0,
+    serviceFailed: 0,
     failedResidents: [],
   };
 
@@ -151,6 +162,30 @@ async function processJob(job: Job<ResidentBackfillJobData>): Promise<BackfillSu
         };
 
         await pushToCaspio(alisPayload, { skipServiceUpsert: true, skipCommunityUpsert: true });
+        if (summary.includeServiceUpdates) {
+          try {
+            const serviceResult = await reconcileResidentServiceSnapshot({
+              companyId: company.id,
+              residentId,
+              communityId,
+              payload: alisPayload,
+            });
+            if (serviceResult === 'unchanged') {
+              summary.serviceUnchanged += 1;
+            } else if (serviceResult === 'skipped') {
+              summary.serviceSkipped += 1;
+            } else {
+              summary.serviceWrites += 1;
+            }
+          } catch (error) {
+            summary.serviceFailed += 1;
+            const message = error instanceof Error ? error.message : String(error);
+            logger.error(
+              { companyKey, communityId, residentId, error: message },
+              'resident_backfill_service_failed',
+            );
+          }
+        }
         summary.succeeded += 1;
       } catch (error) {
         summary.failed += 1;
