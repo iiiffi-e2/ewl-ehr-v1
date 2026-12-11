@@ -144,9 +144,7 @@ describe('caspioClient community lookup exact matching', () => {
     });
     const mockApiGet = jest
       .fn()
-      // four filtered attempts: CommunityID as number/string x RoomNumber as string/number
-      .mockResolvedValueOnce({ data: [] })
-      .mockResolvedValueOnce({ data: [] })
+      // CommunityID as number, then as string. RoomNumber stays quoted.
       .mockResolvedValueOnce({ data: [] })
       .mockResolvedValueOnce({ data: [] })
       // fallback full scan
@@ -183,13 +181,7 @@ describe('caspioClient community lookup exact matching', () => {
     });
     const mockApiGet = jest
       .fn()
-      // four filtered attempts return only non-exact rows
-      .mockResolvedValueOnce({
-        data: [{ CommunityID: 113, RoomNumber: '48', CUID: '447', CommunityName: 'Allen' }],
-      })
-      .mockResolvedValueOnce({
-        data: [{ CommunityID: 113, RoomNumber: '48', CUID: '447', CommunityName: 'Allen' }],
-      })
+      // CommunityID number and string filters return only non-exact rows
       .mockResolvedValueOnce({
         data: [{ CommunityID: 113, RoomNumber: '48', CUID: '447', CommunityName: 'Allen' }],
       })
@@ -358,6 +350,48 @@ describe('caspioClient community lookup exact matching', () => {
     );
     });
 
+  it('does not compare RoomNumber as an integer', async () => {
+    const mockAuthPost = jest.fn().mockResolvedValue({
+      data: {
+        access_token: 'token-1',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      },
+    });
+    const mockApiGet = jest.fn().mockResolvedValue({
+      data: [
+        {
+          CommunityID: 934,
+          RoomNumber: '2210',
+          CUID: '864',
+          CommunityName: 'YourLife Coconut Creek',
+        },
+      ],
+    });
+
+    const { createHttpClient } = require('../../../src/config/axios.js');
+    createHttpClient
+      .mockImplementationOnce(() => ({ post: mockAuthPost }))
+      .mockImplementationOnce(() => ({ get: mockApiGet, post: jest.fn(), put: jest.fn() }));
+
+    const { findCommunityByIdAndRoomNumber } = await import(
+      '../../../src/integrations/caspio/caspioClient.js'
+    );
+
+    const result = await findCommunityByIdAndRoomNumber(934, '2210', 'YourLife Coconut Creek');
+    expect(result.found).toBe(true);
+
+    const wheres = mockApiGet.mock.calls.map((call: unknown[]) => {
+      const params = new URLSearchParams(String(call[0]).split('?')[1] ?? '');
+      return params.get('q.where') ?? '';
+    });
+    expect(wheres.length).toBeGreaterThan(0);
+    for (const where of wheres) {
+      expect(where).toContain("RoomNumber='2210'");
+      expect(where).not.toMatch(/RoomNumber=\d/);
+    }
+  });
+
   it('continues lookup when one filter variant gets SQL conversion 400', async () => {
     const axios = require('axios');
     (axios.isAxiosError as jest.Mock).mockImplementation((err: unknown) => {
@@ -385,17 +419,12 @@ describe('caspioClient community lookup exact matching', () => {
     };
     const mockApiGet = jest
       .fn()
-      // CommunityID number + RoomNumber string
-      .mockResolvedValueOnce({ data: [] })
-      // CommunityID number + RoomNumber number (fails on mixed-type room column)
+      // CommunityID number + quoted RoomNumber. SqlServerError is not retried unpaged.
       .mockRejectedValueOnce(conversionError)
-      .mockRejectedValueOnce(conversionError)
-      // CommunityID string + RoomNumber string
+      // CommunityID string + quoted RoomNumber
       .mockResolvedValueOnce({
         data: [{ CommunityID: 113, RoomNumber: '49', CUID: '259', CommunityName: 'EyeWatch LIVE' }],
-      })
-      // CommunityID string + RoomNumber number
-      .mockResolvedValueOnce({ data: [] });
+      });
 
     const { createHttpClient } = require('../../../src/config/axios.js');
     createHttpClient

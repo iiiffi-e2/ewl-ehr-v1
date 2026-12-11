@@ -188,6 +188,63 @@ describe('caspioClient service helpers', () => {
     expect((result.record as Record<string, unknown>).CUID).toBe('263');
   });
 
+  it('looks up service rows with quoted patient number and CUID', async () => {
+    const mockAuthPost = jest.fn().mockResolvedValue({
+      data: {
+        access_token: 'token-1',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      },
+    });
+    const mockApiGet = jest.fn().mockResolvedValue({
+      data: [
+        {
+          PK_ID: 10,
+          PatientNumber: '512912',
+          CUID: '1098',
+          ServiceType: 'Assisted Living',
+          StartDate: '2026-01-10',
+          EndDate: '',
+        },
+      ],
+    });
+
+    const { createHttpClient } = require('../../../src/config/axios.js');
+    createHttpClient
+      .mockImplementationOnce(() => ({ post: mockAuthPost }))
+      .mockImplementationOnce(() => ({ get: mockApiGet, post: jest.fn(), put: jest.fn() }));
+
+    const { findActiveOrLatestServiceRow, listServiceRowsForPatient, listOpenServiceRowsByCuidAndServiceType } =
+      await import('../../../src/integrations/caspio/caspioClient.js');
+
+    const active = await findActiveOrLatestServiceRow({ patientNumber: '512912', cuid: '1098' });
+    expect(active.found).toBe(true);
+
+    const listed = await listServiceRowsForPatient({ patientNumber: '512912', cuid: '1098' });
+    expect(listed).toHaveLength(1);
+
+    const byCuid = await listOpenServiceRowsByCuidAndServiceType({
+      cuid: '1098',
+      serviceType: 'Vacant',
+    });
+    expect(byCuid).toEqual([]);
+
+    const wheres = mockApiGet.mock.calls.map((call: unknown[]) => {
+      const params = new URLSearchParams(String(call[0]).split('?')[1] ?? '');
+      return params.get('q.where') ?? '';
+    });
+    expect(wheres.length).toBeGreaterThan(0);
+    for (const where of wheres) {
+      expect(where).not.toMatch(/(?:PatientNumber|CUID)=\d/);
+      if (where.includes('PatientNumber')) {
+        expect(where).toContain("PatientNumber='512912'");
+      }
+      if (where.includes('CUID')) {
+        expect(where).toContain("CUID='1098'");
+      }
+    }
+  });
+
   it('finds open service row by CUID and ServiceType without PatientNumber', async () => {
     const mockAuthPost = jest.fn().mockResolvedValue({
       data: {

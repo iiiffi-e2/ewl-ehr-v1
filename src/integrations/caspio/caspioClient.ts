@@ -200,9 +200,11 @@ async function fetchRecordsWithWherePaged(
       if (
         pageNumber === 1 &&
         axios.isAxiosError(error) &&
-        error.response?.status === 400
+        error.response?.status === 400 &&
+        !isCaspioSqlServerError(error)
       ) {
         // Fallback for environments that reject q.pageNumber/q.pageSize.
+        // A SqlServerError is a bad WHERE clause; repeating it unpaged fails the same way.
         const nonPagedUrl = makeUrl();
         const response = await apiClient.get(nonPagedUrl, {
           headers: {
@@ -226,6 +228,17 @@ async function fetchRecordsWithWherePaged(
     'caspio_query_max_pages_reached',
   );
   return records;
+}
+
+function isCaspioSqlServerError(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) {
+    return false;
+  }
+  const data = error.response?.data;
+  if (!data || typeof data !== 'object') {
+    return false;
+  }
+  return (data as { Code?: unknown }).Code === 'SqlServerError';
 }
 
 function extractRecordsFromResponse(data: unknown): unknown[] {
@@ -852,13 +865,11 @@ export async function findCommunityByIdAndRoomNumber(
         normalizedRoomForMatch,
         ...(baseRoomForMatch && baseRoomForMatch !== normalizedRoomForMatch ? [baseRoomForMatch] : []),
       ];
-      const roomAsNumber = Number(normalizedRoomForMatch);
+      // RoomNumber is nvarchar (values like "104 B"). An unquoted number makes SQL Server
+      // cast the whole column to int and reject the query.
       const roomFilterValues: Array<string | number> = Array.from(
         new Set([normalizedRoom, normalizedRoomForMatch]),
       );
-      if (Number.isFinite(roomAsNumber)) {
-        roomFilterValues.push(roomAsNumber);
-      }
 
       const communityFilterValues: Array<string | number> = [communityId, String(communityId)];
 
@@ -1197,14 +1208,6 @@ export async function findActiveOrLatestServiceRow(params: {
     const cuidString = String(params.cuid).trim();
     const patientVariants: Array<string | number> = [patientNumberString];
     const cuidVariants: Array<string | number> = [cuidString];
-    const parsedPatientNumber = Number(patientNumberString);
-    const parsedCuid = Number(cuidString);
-    if (/^-?\d+(\.\d+)?$/.test(patientNumberString) && Number.isFinite(parsedPatientNumber)) {
-      patientVariants.push(parsedPatientNumber);
-    }
-    if (/^-?\d+(\.\d+)?$/.test(cuidString) && Number.isFinite(parsedCuid)) {
-      cuidVariants.push(parsedCuid);
-    }
 
     const aggregated: Array<Record<string, unknown>> = [];
     const seen = new Set<string>();
@@ -1304,14 +1307,6 @@ export async function listServiceRowsForPatient(params: {
     const cuidString = params.cuid?.trim() ?? '';
     const patientVariants: Array<string | number> = [patientNumberString];
     const cuidVariants: Array<string | number> = cuidString ? [cuidString] : [];
-    const parsedPatientNumber = Number(patientNumberString);
-    const parsedCuid = Number(cuidString);
-    if (/^-?\d+(\.\d+)?$/.test(patientNumberString) && Number.isFinite(parsedPatientNumber)) {
-      patientVariants.push(parsedPatientNumber);
-    }
-    if (cuidString && /^-?\d+(\.\d+)?$/.test(cuidString) && Number.isFinite(parsedCuid)) {
-      cuidVariants.push(parsedCuid);
-    }
 
     const aggregated: Array<Record<string, unknown>> = [];
     const seen = new Set<string>();
@@ -1412,10 +1407,6 @@ export async function listOpenServiceRowsByCuidAndServiceType(params: {
     const cuidString = String(params.cuid).trim();
     const serviceTypeString = String(params.serviceType).trim();
     const cuidVariants: Array<string | number> = [cuidString];
-    const parsedCuid = Number(cuidString);
-    if (/^-?\d+(\.\d+)?$/.test(cuidString) && Number.isFinite(parsedCuid)) {
-      cuidVariants.push(parsedCuid);
-    }
 
     const aggregated: Array<Record<string, unknown>> = [];
     const seen = new Set<string>();
