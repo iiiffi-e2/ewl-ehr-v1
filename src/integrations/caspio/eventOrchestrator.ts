@@ -2327,6 +2327,7 @@ type SnapshotRoom = {
   roomNumber?: string;
   startDate?: string;
   isPrimary: boolean;
+  isActive: boolean;
   endDate: unknown;
 };
 
@@ -2351,13 +2352,16 @@ function readSnapshotRooms(value: unknown): SnapshotRoom[] {
         'startDate',
         'AssignmentDate',
         'assignmentDate',
+        'assignmentDateUTC',
+        'AssignmentDateUTC',
       ]),
       isPrimary:
         record.IsPrimary === true ||
         record.isPrimary === true ||
         record.IsPrimary === 'true' ||
         record.isPrimary === 'true',
-      endDate: record.EndDate ?? record.endDate,
+      isActive: record.IsActiveAssignment === true || record.isActiveAssignment === true,
+      endDate: record.EndDate ?? record.endDate ?? record.EndDateUTC ?? record.endDateUTC,
     });
   }
   return rooms;
@@ -2371,7 +2375,9 @@ function selectCurrentRoom(payload: AlisPayload): { roomNumber?: string; startDa
   const open = candidates.filter(
     (row) => assignmentIsOpen(row.endDate) && row.roomNumber && row.startDate,
   );
-  const current = open.find((row) => row.isPrimary) ?? open[0];
+  const active = open.filter((row) => row.isActive);
+  const pool = active.length > 0 ? active : open;
+  const current = pool.find((row) => row.isPrimary) ?? pool[0];
   if (!current) return undefined;
   return { roomNumber: current.roomNumber, startDate: current.startDate };
 }

@@ -146,12 +146,18 @@ export type AlisRoomAssignment = {
   roomNumber?: string;
   AssignmentDate?: string;
   assignmentDate?: string;
+  assignmentDateUTC?: string;
+  AssignmentDateUTC?: string;
   StartDate?: string;
   startDate?: string;
   EndDate?: string;
   endDate?: string;
+  endDateUTC?: string | null;
+  EndDateUTC?: string | null;
   IsPrimary?: boolean;
   isPrimary?: boolean;
+  isActiveAssignment?: boolean;
+  IsActiveAssignment?: boolean;
 };
 
 export type AlisDiagnosisOrAllergy = {

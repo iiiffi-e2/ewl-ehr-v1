@@ -294,6 +294,38 @@ describe('reconcileResidentServiceSnapshot', () => {
     });
   });
 
+  it('uses assignmentDateUTC as the service start when StartDate is absent', async () => {
+    listOpenServiceRowsForPatientMock.mockResolvedValue([]);
+    listOpenServiceRowsByCuidAndServiceTypeMock.mockResolvedValue([]);
+    const source = payload({ startDate: undefined, roomNumber: '110' });
+    source.data.roomAssignments = [
+      {
+        roomNumber: '110',
+        assignmentDateUTC: '2026-04-02T05:00:00.0000000',
+        endDateUTC: null,
+        isActiveAssignment: true,
+      },
+    ];
+
+    const result = await reconcileResidentServiceSnapshot({
+      companyId: 10,
+      residentId: 71703,
+      communityId: 113,
+      payload: source,
+    });
+
+    expect(result).toBe('created');
+    expect(upsertByFieldsMock).toHaveBeenCalledWith(
+      'Service_Table_API',
+      expect.arrayContaining([{ field: 'StartDate', value: '04/02/2026 01:00:00' }]),
+      expect.objectContaining({
+        RoomNumber: '110',
+        StartDate: '04/02/2026 01:00:00',
+        ServiceType: 'Assisted Living',
+      }),
+    );
+  });
+
   it('skips the service table when the open room assignment has no start date', async () => {
     listOpenServiceRowsForPatientMock.mockResolvedValue([]);
 
