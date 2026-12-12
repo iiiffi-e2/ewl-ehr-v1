@@ -852,6 +852,38 @@ async function createServiceRow(params: {
     filters.push({ field: 'ServiceType', value: params.serviceType });
   }
 
+  if (params.patientNumber && params.serviceType) {
+    const openRows = await listOpenServiceRowsForPatient({
+      patientNumber: params.patientNumber,
+      cuid: params.cuid,
+    });
+    const sameOpenLine = openRows.filter((row) => {
+      if (normalizeServiceType(row.record.ServiceType) !== normalizeServiceType(params.serviceType)) {
+        return false;
+      }
+      return readServiceRowCuid(row.record) === params.cuid;
+    });
+    if (sameOpenLine.length > 0) {
+      await writeResidentNameOnRows(sameOpenLine, params.residentName);
+      logger.info(
+        {
+          eventMessageId: params.eventMessageId,
+          eventType: params.eventType,
+          residentId: params.residentId,
+          communityId: params.communityId,
+          source: params.source,
+          patientNumber: params.patientNumber,
+          cuid: params.cuid,
+          serviceType: params.serviceType,
+          startDate: params.startDate,
+          existingIds: sameOpenLine.map((row) => row.id),
+        },
+        'service_row_skipped_existing_open_line',
+      );
+      return;
+    }
+  }
+
   const result = await upsertByFields(
     env.CASPIO_SERVICE_TABLE_NAME,
     filters,
@@ -1242,6 +1274,7 @@ async function applyRoomTransferServiceTable(params: {
     source: 'room_transfer_destination_vacant',
   });
   if (destinationAlreadyOpen) {
+    await closeDuplicateOpenServiceRows(destinationRows, resolvedServiceType, boundaryDate);
     await writeResidentNameOnRows(destinationRows, params.residentName);
   }
 
@@ -2453,6 +2486,60 @@ function roomLookupCandidates(roomNumber: string, bed: string | undefined): stri
   return [`${roomNumber} ${trimmedBed}`, `${roomNumber}${trimmedBed}`, roomNumber];
 }
 
+function serviceStartDay(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  const mdy = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (mdy) {
+    return `${mdy[1].padStart(2, '0')}/${mdy[2].padStart(2, '0')}/${mdy[3]}`;
+  }
+  const iso = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!iso) return undefined;
+  return `${iso[2]}/${iso[3]}/${iso[1]}`;
+}
+
+function sameServiceRoom(
+  rowRoom: string | undefined,
+  roomNumber: string,
+  bed: string | undefined,
+): boolean {
+  if (!rowRoom) return false;
+  const compact = (value: string) => value.replace(/\s+/g, '').toLowerCase();
+  return roomLookupCandidates(roomNumber, bed).some((candidate) => compact(candidate) === compact(rowRoom));
+}
+
+async function closeDuplicateOpenServiceRows(
+  rows: Array<{ id: string; record: { ServiceType?: string; StartDate?: string } }>,
+  serviceType: string,
+  boundaryDate: string,
+): Promise<void> {
+  const wanted = normalizeServiceType(serviceType);
+  const matches = rows.filter((row) => normalizeServiceType(row.record.ServiceType) === wanted);
+  if (matches.length <= 1) return;
+  const boundaryDay = serviceStartDay(boundaryDate);
+  const ranked = [...matches].sort((left, right) => {
+    const leftPreferred =
+      boundaryDay !== undefined && serviceStartDay(left.record.StartDate) === boundaryDay ? 0 : 1;
+    const rightPreferred =
+      boundaryDay !== undefined && serviceStartDay(right.record.StartDate) === boundaryDay ? 0 : 1;
+    if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred;
+    return parseServiceDate(left.record.StartDate) - parseServiceDate(right.record.StartDate);
+  });
+  for (const extra of ranked.slice(1)) {
+    await updateRecordById(env.CASPIO_SERVICE_TABLE_NAME, extra.id, { EndDate: boundaryDate });
+    logger.info(
+      {
+        serviceRowId: extra.id,
+        serviceType,
+        startDate: extra.record.StartDate ?? null,
+        endDate: boundaryDate,
+        keptServiceRowId: ranked[0]?.id ?? null,
+      },
+      'duplicate_open_service_row_closed',
+    );
+  }
+}
+
 function classificationFromPayload(payload: AlisPayload): string | undefined {
   const resident = payload.data.resident as Record<string, unknown>;
   const basicInfo = payload.data.basicInfo as Record<string, unknown>;
@@ -2556,7 +2643,7 @@ export async function reconcileResidentServiceSnapshot(params: {
   const destinationRows = openRows.filter((row) => {
     const rowCuid = readServiceRowCuid(row.record);
     const rowRoom = readServiceRowRoom(row.record);
-    return rowCuid === destinationCuid || (!rowCuid && rowRoom === roomNumber);
+    return rowCuid === destinationCuid || sameServiceRoom(rowRoom, roomNumber, currentRoom?.bed);
   });
   const leftBehind: Array<{ cuid: string; roomNumber?: string }> = [];
   const seenLeftBehind = new Set<string>();
@@ -2633,6 +2720,7 @@ export async function reconcileResidentServiceSnapshot(params: {
         source: 'backfill_room_transfer_new_room',
       });
     } else {
+      await closeDuplicateOpenServiceRows(destinationRows, incomingServiceType, boundaryDate);
       await writeResidentNameOnRows(destinationRows, residentName);
     }
     await closeOpenVacantServiceRowForCuid({
@@ -2651,6 +2739,9 @@ export async function reconcileResidentServiceSnapshot(params: {
     (row) => normalizeServiceType(row.record.ServiceType) === normalizeServiceType(incomingServiceType),
   );
   if (matchingDestination || (!classification && destinationRows.length > 0)) {
+    if (matchingDestination) {
+      await closeDuplicateOpenServiceRows(destinationRows, incomingServiceType, boundaryDate);
+    }
     await writeResidentNameOnRows(destinationRows, residentName);
     return 'unchanged';
   }

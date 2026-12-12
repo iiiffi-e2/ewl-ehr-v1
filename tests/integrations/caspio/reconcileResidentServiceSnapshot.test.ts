@@ -135,6 +135,47 @@ describe('reconcileResidentServiceSnapshot', () => {
     expect(upsertByFieldsMock).not.toHaveBeenCalled();
   });
 
+  it('closes a duplicate open row and keeps the line whose start date matches the room assignment', async () => {
+    listOpenServiceRowsForPatientMock.mockResolvedValue([
+      {
+        id: 'svc-move-in',
+        record: {
+          ServiceType: 'Assisted Living',
+          CUID: '259',
+          RoomNumber: '101',
+          StartDate: '04/01/2026',
+        },
+      },
+      {
+        id: 'svc-assignment',
+        record: {
+          ServiceType: 'Assisted Living',
+          CUID: '259',
+          RoomNumber: '101',
+          StartDate: '04/02/2026',
+        },
+      },
+    ]);
+
+    const result = await reconcileResidentServiceSnapshot({
+      companyId: 10,
+      residentId: 71703,
+      communityId: 113,
+      payload: payload({ startDate: '2026-04-02' }),
+    });
+
+    expect(result).toBe('unchanged');
+    expect(updateRecordByIdMock).toHaveBeenCalledWith('Service_Table_API', 'svc-move-in', {
+      EndDate: '04/02/2026',
+    });
+    expect(updateRecordByIdMock).not.toHaveBeenCalledWith(
+      'Service_Table_API',
+      'svc-assignment',
+      expect.anything(),
+    );
+    expect(upsertByFieldsMock).not.toHaveBeenCalled();
+  });
+
   it('writes ResidentName on a matching open row without opening a new service line', async () => {
     listOpenServiceRowsForPatientMock.mockResolvedValue([
       {
