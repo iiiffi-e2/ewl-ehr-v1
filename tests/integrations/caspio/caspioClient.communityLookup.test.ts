@@ -387,8 +387,51 @@ describe('caspioClient community lookup exact matching', () => {
     });
     expect(wheres.length).toBeGreaterThan(0);
     for (const where of wheres) {
-      expect(where).toContain("RoomNumber='2210'");
+      expect(where).toContain('CommunityID=');
       expect(where).not.toMatch(/RoomNumber=\d/);
+    }
+  });
+
+  it('matches an ALIS community name that only differs by a small word and reuses the loaded rooms', async () => {
+    const mockAuthPost = jest.fn().mockResolvedValue({
+      data: {
+        access_token: 'token-1',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      },
+    });
+    const mockApiGet = jest.fn().mockResolvedValue({
+      data: [
+        { CommunityID: 932, RoomNumber: '110 A', CUID: '264849', CommunityName: 'YourLife Pensacola' },
+        { CommunityID: 932, RoomNumber: '208 B', CUID: '264866', CommunityName: 'YourLife Pensacola' },
+      ],
+    });
+
+    const { createHttpClient } = require('../../../src/config/axios.js');
+    createHttpClient
+      .mockImplementationOnce(() => ({ post: mockAuthPost }))
+      .mockImplementationOnce(() => ({ get: mockApiGet, post: jest.fn(), put: jest.fn() }));
+
+    const { findCommunityByIdAndRoomNumber } = await import(
+      '../../../src/integrations/caspio/caspioClient.js'
+    );
+
+    const first = await findCommunityByIdAndRoomNumber(932, '110 A', 'YourLife of Pensacola');
+    expect(first.found).toBe(true);
+    expect(first.record).toEqual(expect.objectContaining({ CUID: '264849' }));
+    const callsAfterFirst = mockApiGet.mock.calls.length;
+
+    const second = await findCommunityByIdAndRoomNumber(932, '208B', 'YourLife of Pensacola');
+    expect(second.found).toBe(true);
+    expect(second.record).toEqual(expect.objectContaining({ CUID: '264866' }));
+    expect(mockApiGet.mock.calls.length).toBe(callsAfterFirst);
+
+    const wheres = mockApiGet.mock.calls.map((call: unknown[]) => {
+      const params = new URLSearchParams(String(call[0]).split('?')[1] ?? '');
+      return params.get('q.where') ?? '';
+    });
+    for (const where of wheres) {
+      expect(where).not.toContain('YourLife of Pensacola');
     }
   });
 

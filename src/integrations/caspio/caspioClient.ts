@@ -742,6 +742,179 @@ export async function findRecordByResidentIdAndCommunityId(
 /**
  * Find community lookup record by CommunityID (CommunityTable_API)
  */
+const COMMUNITY_ROWS_CACHE_TTL_MS = 10 * 60 * 1000;
+
+type CommunityRowsCacheEntry = {
+  expiresAt: number;
+  records: CommunityTableRecord[];
+  scannedAll: boolean;
+};
+
+const communityRowsCache = new Map<string, CommunityRowsCacheEntry>();
+const communityRowsInflight = new Map<string, Promise<CommunityRowsCacheEntry>>();
+
+function communityRecordBelongsToId(record: Record<string, unknown>, communityId: number): boolean {
+  const recordCommunityId = readComparableField(record, [
+    'CommunityID',
+    'CommunityId',
+    'communityId',
+    'communityID',
+  ]);
+  return recordCommunityId === String(communityId);
+}
+
+function communityNamesLooselyMatch(left?: string, right?: string): boolean {
+  const directLeft = normalizeCommunityNameForMatch(left);
+  const directRight = normalizeCommunityNameForMatch(right);
+  if (!directLeft || !directRight) return false;
+  if (directLeft === directRight) return true;
+  const loosen = (value: string) => value.replace(/\b(of|the|at|and)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const looseLeft = loosen(directLeft);
+  const looseRight = loosen(directRight);
+  return looseLeft.length > 0 && looseLeft === looseRight;
+}
+
+function communityRowIdentity(record: Record<string, unknown>): string {
+  const id = record.PK_ID ?? record.PK ?? record.id ?? record.Id;
+  if (id !== undefined && id !== null && String(id).length > 0) {
+    return `id:${String(id)}`;
+  }
+  return [
+    readComparableField(record, ['CommunityID', 'CommunityId', 'communityId', 'communityID']) ?? '',
+    readComparableField(record, ['RoomNumber', 'roomNumber', 'Room', 'room']) ?? '',
+    readComparableField(record, ['CommunityName', 'communityName']) ?? '',
+    readComparableField(record, ['CUID', 'cuid']) ?? '',
+  ].join('|');
+}
+
+function selectCommunityRoomRecord(
+  records: CommunityTableRecord[],
+  communityId: number,
+  roomNumber: string,
+  communityName: string,
+): CommunityTableRecord | undefined {
+  const normalizedRoom = roomNumber.trim();
+  const normalizedRoomForMatch = normalizeRoomNumberForMatch(normalizedRoom) ?? normalizedRoom;
+  const baseRoomForMatch = getBaseRoomNumberForMatch(normalizedRoomForMatch);
+  const roomMatches = records.filter((record) => {
+    if (!communityRecordBelongsToId(record, communityId)) return false;
+    const recordRoom = readComparableField(record, [
+      'RoomNumber',
+      'roomNumber',
+      'Room',
+      'room',
+      'ApartmentNumber',
+      'Apartment',
+    ]);
+    const recordRoomForMatch = normalizeRoomNumberForMatch(recordRoom);
+    if (!recordRoomForMatch) return false;
+    if (recordRoomForMatch === normalizedRoomForMatch) return true;
+    return Boolean(baseRoomForMatch && recordRoomForMatch === baseRoomForMatch);
+  });
+  const exactRoomMatches = roomMatches.filter((record) => {
+    const recordRoom = readComparableField(record, [
+      'RoomNumber',
+      'roomNumber',
+      'Room',
+      'room',
+      'ApartmentNumber',
+      'Apartment',
+    ]);
+    return normalizeRoomNumberForMatch(recordRoom) === normalizedRoomForMatch;
+  });
+  const pool = exactRoomMatches.length > 0 ? exactRoomMatches : roomMatches;
+  const nameMatches = pool.filter((record) =>
+    communityNamesLooselyMatch(
+      readComparableField(record, ['CommunityName', 'communityName']),
+      communityName,
+    ),
+  );
+  if (nameMatches.length > 0) return nameMatches[0];
+  const cuids = new Set(
+    pool
+      .map((record) => readComparableField(record, ['CUID', 'cuid']))
+      .filter((cuid): cuid is string => Boolean(cuid)),
+  );
+  if (pool.length > 0 && cuids.size <= 1) return pool[0];
+  return undefined;
+}
+
+async function loadCommunityRows(communityId: number, token: string): Promise<CommunityRowsCacheEntry> {
+  const cacheKey = String(communityId);
+  const cached = communityRowsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached;
+  }
+  const inflight = communityRowsInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const load = (async (): Promise<CommunityRowsCacheEntry> => {
+    const aggregated: CommunityTableRecord[] = [];
+    const seen = new Set<string>();
+    const append = (rows: unknown[]) => {
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const record = row as CommunityTableRecord;
+        const key = communityRowIdentity(record);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        aggregated.push(record);
+      }
+    };
+
+    for (const communityFilterValue of [communityId, String(communityId)] as Array<string | number>) {
+      const whereClause = buildWhereClause([{ field: 'CommunityID', value: communityFilterValue }]);
+      try {
+        append(
+          await fetchRecordsWithWherePaged(env.CASPIO_COMMUNITY_TABLE_NAME, token, whereClause),
+        );
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.status === 400) {
+          logger.warn(
+            {
+              communityId,
+              whereClause,
+              status: error.response.status,
+            },
+            'caspio_community_lookup_filter_variant_failed',
+          );
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    let records = aggregated.filter((record) => communityRecordBelongsToId(record, communityId));
+    let scannedAll = false;
+    if (records.length === 0) {
+      const scanned = await fetchRecordsWithWherePaged(env.CASPIO_COMMUNITY_TABLE_NAME, token);
+      records = (scanned as CommunityTableRecord[]).filter((record) =>
+        communityRecordBelongsToId(record, communityId),
+      );
+      scannedAll = true;
+      logger.info(
+        { communityId, scannedCount: scanned.length },
+        'caspio_community_lookup_fallback_scan',
+      );
+    }
+
+    const entry = {
+      expiresAt: Date.now() + COMMUNITY_ROWS_CACHE_TTL_MS,
+      records,
+      scannedAll,
+    };
+    communityRowsCache.set(cacheKey, entry);
+    return entry;
+  })();
+
+  communityRowsInflight.set(cacheKey, load);
+  try {
+    return await load;
+  } finally {
+    communityRowsInflight.delete(cacheKey);
+  }
+}
+
 export async function findCommunityById(
   communityId: number,
 ): Promise<{ found: boolean; record?: CommunityTableRecord }> {
@@ -749,87 +922,18 @@ export async function findCommunityById(
     const token = await getAccessToken();
 
     try {
-      const filters: Array<{ field: string; value: string | number }> = [
-        { field: 'CommunityID', value: communityId },
-        { field: 'CommunityID', value: String(communityId) },
-      ];
-
-      const records: unknown[] = [];
-      let didFallbackScan = false;
-      const appendFallbackScanRecords = async () => {
-        if (didFallbackScan) {
-          return;
-        }
-        didFallbackScan = true;
-        // Fallback: some Caspio schemas can behave inconsistently for filtered queries.
-        // Retry with an unfiltered scan and exact-match locally.
-        const scanned = await fetchRecordsWithWherePaged(
-          env.CASPIO_COMMUNITY_TABLE_NAME,
-          token,
-        );
-        records.push(...scanned);
-        logger.info(
-          {
-            communityId,
-            scannedCount: scanned.length,
-          },
-          'caspio_community_lookup_fallback_scan',
-        );
-      };
-      for (const filter of filters) {
-        const whereClause = buildWhereClause([{ field: filter.field, value: filter.value }]);
-        const filtered = await fetchRecordsWithWherePaged(
-          env.CASPIO_COMMUNITY_TABLE_NAME,
-          token,
-          whereClause,
-        );
-        records.push(...filtered);
-      }
-      if (records.length === 0) {
-        await appendFallbackScanRecords();
-      }
-
-      const getExactMatches = () =>
-        records.filter((rec) => {
-          const record = rec as Record<string, unknown>;
-          const recordCommunityId = readComparableField(record, [
-            'CommunityID',
-            'CommunityId',
-            'communityId',
-            'communityID',
-          ]);
-          return recordCommunityId === String(communityId);
-        }) as CommunityTableRecord[];
-
-      let exactMatches = getExactMatches();
-      if (exactMatches.length === 0 && !didFallbackScan) {
-        await appendFallbackScanRecords();
-        exactMatches = getExactMatches();
-      }
-
-      if (exactMatches.length === 0) {
-        const sampleRecord = records[0] as Record<string, unknown> | undefined;
+      const loaded = await loadCommunityRows(communityId, token);
+      if (loaded.records.length === 0) {
         logger.debug(
-          {
-            communityId,
-            matchCount: records.length,
-            sampleRecordKeys: sampleRecord ? Object.keys(sampleRecord).slice(0, 20) : [],
-          },
+          { communityId, matchCount: 0 },
           'caspio_community_id_no_exact_match_after_lookup',
         );
         return { found: false };
       }
 
-      if (records.length > 1) {
-        logger.warn(
-          { communityId, matchCount: records.length, exactMatchCount: exactMatches.length },
-          'caspio_multiple_community_matches_found',
-        );
-      }
-
       return {
         found: true,
-        record: exactMatches[0],
+        record: loaded.records[0],
       };
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 404) {
@@ -857,37 +961,25 @@ export async function findCommunityByIdAndRoomNumber(
 
     try {
       const normalizedCommunityName = communityName.trim();
-      const normalizedCommunityNameForMatch =
-        normalizeCommunityNameForMatch(normalizedCommunityName) ?? normalizedCommunityName;
       const normalizedRoom = roomNumber.trim();
-      const normalizedRoomForMatch = normalizeRoomNumberForMatch(normalizedRoom) ?? normalizedRoom;
-      const baseRoomForMatch = getBaseRoomNumberForMatch(normalizedRoomForMatch);
-      const roomMatchCandidates = [
-        normalizedRoomForMatch,
-        ...(baseRoomForMatch && baseRoomForMatch !== normalizedRoomForMatch ? [baseRoomForMatch] : []),
-      ];
-      // RoomNumber is nvarchar (values like "104 B"). An unquoted number makes SQL Server
-      // cast the whole column to int and reject the query.
-      const roomFilterValues: Array<string | number> = Array.from(
-        new Set([normalizedRoom, normalizedRoomForMatch]),
+      let loaded = await loadCommunityRows(communityId, token);
+      let match = selectCommunityRoomRecord(
+        loaded.records,
+        communityId,
+        normalizedRoom,
+        normalizedCommunityName,
       );
-
-      const communityFilterValues: Array<string | number> = [communityId, String(communityId)];
-
-      const records: unknown[] = [];
-      let didFallbackScan = false;
-      const appendFallbackScanRecords = async () => {
-        if (didFallbackScan) {
-          return;
-        }
-        didFallbackScan = true;
-        // Fallback: scan table and exact-match in code when filtered API returns no rows
-        // or only noisy non-exact rows.
-        const scanned = await fetchRecordsWithWherePaged(
-          env.CASPIO_COMMUNITY_TABLE_NAME,
-          token,
+      if (!match && !loaded.scannedAll) {
+        const scanned = await fetchRecordsWithWherePaged(env.CASPIO_COMMUNITY_TABLE_NAME, token);
+        const records = (scanned as CommunityTableRecord[]).filter((record) =>
+          communityRecordBelongsToId(record, communityId),
         );
-        records.push(...scanned);
+        loaded = {
+          expiresAt: Date.now() + COMMUNITY_ROWS_CACHE_TTL_MS,
+          records,
+          scannedAll: true,
+        };
+        communityRowsCache.set(String(communityId), loaded);
         logger.info(
           {
             communityId,
@@ -897,91 +989,22 @@ export async function findCommunityByIdAndRoomNumber(
           },
           'caspio_community_room_lookup_fallback_scan',
         );
-      };
-      for (const communityFilterValue of communityFilterValues) {
-        for (const roomFilterValue of roomFilterValues) {
-          const whereClause = buildWhereClause([
-            { field: 'CommunityID', value: communityFilterValue },
-            { field: 'CommunityName', value: normalizedCommunityName },
-            { field: 'RoomNumber', value: roomFilterValue },
-          ]);
-          try {
-            const filtered = await fetchRecordsWithWherePaged(
-              env.CASPIO_COMMUNITY_TABLE_NAME,
-              token,
-              whereClause,
-            );
-            records.push(...filtered);
-          } catch (error) {
-            if (axios.isAxiosError(error) && error.response?.status === 400) {
-              logger.warn(
-                {
-                  communityId,
-                  communityName: normalizedCommunityName,
-                  roomNumber: normalizedRoom,
-                  whereClause,
-                  status: error.response.status,
-                  caspioCode:
-                    typeof error.response.data === 'object' &&
-                    error.response.data &&
-                    'Code' in (error.response.data as Record<string, unknown>)
-                      ? (error.response.data as Record<string, unknown>).Code
-                      : undefined,
-                },
-                'caspio_community_room_lookup_filter_variant_failed',
-              );
-              continue;
-            }
-            throw error;
-          }
-        }
-      }
-      if (records.length === 0) {
-        await appendFallbackScanRecords();
+        match = selectCommunityRoomRecord(
+          loaded.records,
+          communityId,
+          normalizedRoom,
+          normalizedCommunityName,
+        );
       }
 
-      const getExactMatches = (targetRoomNumber: string) =>
-        records.filter((rec) => {
-          const record = rec as Record<string, unknown>;
-          const recordCommunityId = readComparableField(record, [
-            'CommunityID',
-            'CommunityId',
-            'communityId',
-            'communityID',
-          ]);
-          const recordRoomNumber = readComparableField(record, [
-            'RoomNumber',
-            'roomNumber',
-            'Room',
-            'room',
-            'ApartmentNumber',
-            'Apartment',
-          ]);
-          const recordCommunityName = readComparableField(record, [
-            'CommunityName',
-            'communityName',
-          ]);
-          return (
-            recordCommunityId === String(communityId) &&
-            normalizeCommunityNameForMatch(recordCommunityName) === normalizedCommunityNameForMatch &&
-            normalizeRoomNumberForMatch(recordRoomNumber) === targetRoomNumber
-          );
-        }) as CommunityTableRecord[];
-
-      let exactMatches = roomMatchCandidates.flatMap((candidate) => getExactMatches(candidate));
-      if (exactMatches.length === 0 && !didFallbackScan) {
-        await appendFallbackScanRecords();
-        exactMatches = roomMatchCandidates.flatMap((candidate) => getExactMatches(candidate));
-      }
-
-      if (exactMatches.length === 0) {
-        const sampleRecord = records[0] as Record<string, unknown> | undefined;
+      if (!match) {
+        const sampleRecord = loaded.records[0] as Record<string, unknown> | undefined;
         logger.debug(
           {
             communityId,
             communityName: normalizedCommunityName,
             roomNumber: normalizedRoom,
-            matchCount: records.length,
+            matchCount: loaded.records.length,
             sampleRecordKeys: sampleRecord ? Object.keys(sampleRecord).slice(0, 20) : [],
           },
           'caspio_community_room_no_exact_match_after_lookup',
@@ -989,22 +1012,9 @@ export async function findCommunityByIdAndRoomNumber(
         return { found: false };
       }
 
-      if (records.length > 1) {
-        logger.warn(
-          {
-            communityId,
-            communityName: normalizedCommunityName,
-            roomNumber: normalizedRoom,
-            matchCount: records.length,
-            exactMatchCount: exactMatches.length,
-          },
-          'caspio_multiple_community_room_matches_found',
-        );
-      }
-
       return {
         found: true,
-        record: exactMatches[0],
+        record: match,
       };
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 404) {
