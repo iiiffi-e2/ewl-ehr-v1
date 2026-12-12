@@ -304,6 +304,7 @@ describe('reconcileResidentServiceSnapshot', () => {
         assignmentDateUTC: '2026-04-02T05:00:00.0000000',
         endDateUTC: null,
         isActiveAssignment: true,
+        bedLetter: 'A',
       },
     ];
 
@@ -319,10 +320,44 @@ describe('reconcileResidentServiceSnapshot', () => {
       'Service_Table_API',
       expect.arrayContaining([{ field: 'StartDate', value: '04/02/2026 01:00:00' }]),
       expect.objectContaining({
-        RoomNumber: '110',
+        RoomNumber: '110 A',
         StartDate: '04/02/2026 01:00:00',
         ServiceType: 'Assisted Living',
       }),
+    );
+  });
+
+  it('looks up the Caspio room with the bed when the bare room has no CUID', async () => {
+    listOpenServiceRowsForPatientMock.mockResolvedValue([]);
+    getCommunityEnrichmentMock.mockImplementation(async (_communityId: number, room?: string | number | null) => {
+      if (String(room) === '110 A') {
+        return { CUID: '259', CommunityName: 'Test Community', CommunityGroup: 'Group A' };
+      }
+      return { CommunityName: 'Test Community', CommunityGroup: 'Group A' };
+    });
+    const source = payload({ startDate: '2026-04-02', roomNumber: '110' });
+    source.data.roomAssignments = [
+      {
+        roomNumber: '110',
+        StartDate: '2026-04-02',
+        bedLetter: 'A',
+        isActiveAssignment: true,
+      },
+    ];
+
+    const result = await reconcileResidentServiceSnapshot({
+      companyId: 10,
+      residentId: 71703,
+      communityId: 113,
+      payload: source,
+    });
+
+    expect(result).toBe('created');
+    expect(getCommunityEnrichmentMock).toHaveBeenCalledWith(113, '110 A', 'Test Community');
+    expect(upsertByFieldsMock).toHaveBeenCalledWith(
+      'Service_Table_API',
+      expect.anything(),
+      expect.objectContaining({ RoomNumber: '110 A', CUID: '259' }),
     );
   });
 
@@ -336,7 +371,7 @@ describe('reconcileResidentServiceSnapshot', () => {
       payload: payload({ startDate: undefined }),
     });
 
-    expect(result).toBe('skipped');
+    expect(result).toBe('skipped_missing_room_start');
     expect(updateRecordByIdMock).not.toHaveBeenCalled();
     expect(upsertByFieldsMock).not.toHaveBeenCalled();
   });

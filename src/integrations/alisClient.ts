@@ -158,6 +158,10 @@ export type AlisRoomAssignment = {
   isPrimary?: boolean;
   isActiveAssignment?: boolean;
   IsActiveAssignment?: boolean;
+  bedLetter?: string;
+  BedLetter?: string;
+  bed?: string;
+  Bed?: string;
 };
 
 export type AlisDiagnosisOrAllergy = {

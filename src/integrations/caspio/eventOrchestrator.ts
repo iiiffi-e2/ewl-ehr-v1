@@ -2321,10 +2321,17 @@ async function handleLeaveEndEvent(
   );
 }
 
-export type ServiceSnapshotResult = 'unchanged' | 'service_changed' | 'room_changed' | 'created' | 'skipped';
+export type ServiceSnapshotResult =
+  | 'unchanged'
+  | 'service_changed'
+  | 'room_changed'
+  | 'created'
+  | 'skipped_missing_room_start'
+  | 'skipped_missing_cuid';
 
 type SnapshotRoom = {
   roomNumber?: string;
+  bed?: string;
   startDate?: string;
   isPrimary: boolean;
   isActive: boolean;
@@ -2347,6 +2354,7 @@ function readSnapshotRooms(value: unknown): SnapshotRoom[] {
       roomNumber: normalizeRoomIdentifier(
         extractStringValue(record, ['RoomNumber', 'roomNumber', 'Room', 'room']),
       ),
+      bed: extractStringValue(record, ['bedLetter', 'BedLetter', 'bed', 'Bed']),
       startDate: extractStringValue(record, [
         'StartDate',
         'startDate',
@@ -2367,7 +2375,9 @@ function readSnapshotRooms(value: unknown): SnapshotRoom[] {
   return rooms;
 }
 
-function selectCurrentRoom(payload: AlisPayload): { roomNumber?: string; startDate?: string } | undefined {
+function selectCurrentRoom(
+  payload: AlisPayload,
+): { roomNumber?: string; bed?: string; startDate?: string } | undefined {
   const assignments = readSnapshotRooms(payload.data.roomAssignments);
   const resident = payload.data.resident as Record<string, unknown>;
   const residentRooms = readSnapshotRooms(resident.Rooms ?? resident.rooms);
@@ -2379,7 +2389,13 @@ function selectCurrentRoom(payload: AlisPayload): { roomNumber?: string; startDa
   const pool = active.length > 0 ? active : open;
   const current = pool.find((row) => row.isPrimary) ?? pool[0];
   if (!current) return undefined;
-  return { roomNumber: current.roomNumber, startDate: current.startDate };
+  return { roomNumber: current.roomNumber, bed: current.bed, startDate: current.startDate };
+}
+
+function roomLookupCandidates(roomNumber: string, bed: string | undefined): string[] {
+  const trimmedBed = bed?.trim();
+  if (!trimmedBed) return [roomNumber];
+  return [`${roomNumber} ${trimmedBed}`, `${roomNumber}${trimmedBed}`, roomNumber];
 }
 
 function classificationFromPayload(payload: AlisPayload): string | undefined {
@@ -2432,7 +2448,7 @@ export async function reconcileResidentServiceSnapshot(params: {
       },
       'backfill_service_skipped_missing_room_start',
     );
-    return 'skipped';
+    return 'skipped_missing_room_start';
   }
 
   const community = params.payload.data.community as Record<string, unknown> | null | undefined;
@@ -2440,7 +2456,23 @@ export async function reconcileResidentServiceSnapshot(params: {
     extractStringValue(community ?? undefined, ['CommunityName', 'communityName']),
   );
   const boundaryDate = normalizeScenarioDateTime(startDate, undefined, communityName);
-  const enrichment = await getCommunityEnrichment(params.communityId, roomNumber, communityName);
+  const lookupRooms = roomLookupCandidates(roomNumber, currentRoom?.bed);
+  let enrichment = await getCommunityEnrichment(params.communityId, lookupRooms[0], communityName);
+  let matchedRoomNumber = lookupRooms[0];
+  if (!enrichment.CUID) {
+    for (const candidate of lookupRooms.slice(1)) {
+      enrichment = await getCommunityEnrichment(params.communityId, candidate, communityName);
+      matchedRoomNumber = candidate;
+      if (enrichment.CUID) break;
+    }
+  }
+  if (!enrichment.CUID && communityName) {
+    for (const candidate of lookupRooms) {
+      enrichment = await getCommunityEnrichment(params.communityId, candidate, undefined);
+      matchedRoomNumber = candidate;
+      if (enrichment.CUID) break;
+    }
+  }
   const destinationCuid = enrichment.CUID;
   if (!destinationCuid) {
     logger.info(
@@ -2448,11 +2480,15 @@ export async function reconcileResidentServiceSnapshot(params: {
         residentId: params.residentId,
         communityId: params.communityId,
         roomNumber,
+        bed: currentRoom?.bed ?? null,
+        lookupRooms,
+        communityName: communityName ?? null,
       },
       'backfill_service_skipped_missing_cuid',
     );
-    return 'skipped';
+    return 'skipped_missing_cuid';
   }
+  const serviceRoomNumber = matchedRoomNumber;
 
   const classification = classificationFromPayload(params.payload);
   const openRows = (await listOpenServiceRowsForPatient({ patientNumber })).filter((row) =>
@@ -2527,7 +2563,7 @@ export async function reconcileResidentServiceSnapshot(params: {
         cuid: destinationCuid,
         communityName: enrichment.CommunityName ?? communityName,
         communityGroup: enrichment.CommunityGroup,
-        roomNumber,
+        roomNumber: serviceRoomNumber,
         serviceType: incomingServiceType,
         startDate: boundaryDate,
         eventMessageId,
@@ -2573,7 +2609,7 @@ export async function reconcileResidentServiceSnapshot(params: {
       cuid: destinationCuid,
       communityName: enrichment.CommunityName ?? communityName,
       communityGroup: enrichment.CommunityGroup,
-      roomNumber,
+      roomNumber: serviceRoomNumber,
       serviceType: incomingServiceType,
       startDate: boundaryDate,
       eventMessageId,
@@ -2590,7 +2626,7 @@ export async function reconcileResidentServiceSnapshot(params: {
     cuid: destinationCuid,
     communityName: enrichment.CommunityName ?? communityName,
     communityGroup: enrichment.CommunityGroup,
-    roomNumber,
+    roomNumber: serviceRoomNumber,
     serviceType: incomingServiceType,
     startDate: boundaryDate,
     eventMessageId,

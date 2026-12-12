@@ -26,6 +26,8 @@ type BackfillSummary = {
   serviceWrites: number;
   serviceUnchanged: number;
   serviceSkipped: number;
+  serviceSkippedMissingRoomStart: number;
+  serviceSkippedMissingCuid: number;
   serviceFailed: number;
   failedResidents: Array<{ residentId: number; error: string }>;
 };
@@ -101,6 +103,8 @@ async function processJob(job: Job<ResidentBackfillJobData>): Promise<BackfillSu
     serviceWrites: 0,
     serviceUnchanged: 0,
     serviceSkipped: 0,
+    serviceSkippedMissingRoomStart: 0,
+    serviceSkippedMissingCuid: 0,
     serviceFailed: 0,
     failedResidents: [],
   };
@@ -172,8 +176,12 @@ async function processJob(job: Job<ResidentBackfillJobData>): Promise<BackfillSu
             });
             if (serviceResult === 'unchanged') {
               summary.serviceUnchanged += 1;
-            } else if (serviceResult === 'skipped') {
+            } else if (serviceResult === 'skipped_missing_room_start') {
               summary.serviceSkipped += 1;
+              summary.serviceSkippedMissingRoomStart += 1;
+            } else if (serviceResult === 'skipped_missing_cuid') {
+              summary.serviceSkipped += 1;
+              summary.serviceSkippedMissingCuid += 1;
             } else {
               summary.serviceWrites += 1;
             }
