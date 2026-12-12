@@ -58,6 +58,8 @@ function payload(overrides?: {
   roomNumber?: string;
   startDate?: string;
   endDate?: string | null;
+  firstName?: string;
+  lastName?: string;
 }): AlisPayload {
   return {
     success: true,
@@ -69,6 +71,8 @@ function payload(overrides?: {
         ResidentId: 71703,
         Status: 'CurrentResident',
         Classification: overrides?.classification ?? 'Assisted Living',
+        FirstName: overrides?.firstName,
+        LastName: overrides?.lastName,
       },
       basicInfo: { ResidentId: 71703 },
       insurance: [],
@@ -128,6 +132,34 @@ describe('reconcileResidentServiceSnapshot', () => {
 
     expect(result).toBe('unchanged');
     expect(updateRecordByIdMock).not.toHaveBeenCalled();
+    expect(upsertByFieldsMock).not.toHaveBeenCalled();
+  });
+
+  it('writes ResidentName on a matching open row without opening a new service line', async () => {
+    listOpenServiceRowsForPatientMock.mockResolvedValue([
+      {
+        id: 'svc-1',
+        record: {
+          ServiceType: 'Assisted Living',
+          CUID: '259',
+          RoomNumber: '101',
+          StartDate: '01/10/2026',
+          ResidentName: '',
+        },
+      },
+    ]);
+
+    const result = await reconcileResidentServiceSnapshot({
+      companyId: 10,
+      residentId: 71703,
+      communityId: 113,
+      payload: payload({ startDate: '2026-04-02', firstName: 'Ada', lastName: 'Lovelace' }),
+    });
+
+    expect(result).toBe('unchanged');
+    expect(updateRecordByIdMock).toHaveBeenCalledWith('Service_Table_API', 'svc-1', {
+      ResidentName: 'Ada Lovelace',
+    });
     expect(upsertByFieldsMock).not.toHaveBeenCalled();
   });
 
@@ -221,7 +253,12 @@ describe('reconcileResidentServiceSnapshot', () => {
       companyId: 10,
       residentId: 71703,
       communityId: 113,
-      payload: payload({ roomNumber: '53', startDate: '2026-04-02' }),
+      payload: payload({
+        roomNumber: '53',
+        startDate: '2026-04-02',
+        firstName: 'Ada',
+        lastName: 'Lovelace',
+      }),
     });
 
     expect(result).toBe('room_changed');
@@ -242,6 +279,10 @@ describe('reconcileResidentServiceSnapshot', () => {
         StartDate: '04/02/2026',
       }),
     );
+    const vacantWrite = upsertByFieldsMock.mock.calls.find(
+      (call) => call[2]?.ServiceType === 'Vacant',
+    );
+    expect(vacantWrite?.[2].ResidentName).toBeUndefined();
     expect(upsertByFieldsMock).toHaveBeenCalledWith(
       'Service_Table_API',
       expect.arrayContaining([
@@ -256,6 +297,7 @@ describe('reconcileResidentServiceSnapshot', () => {
         RoomNumber: '53',
         ServiceType: 'Assisted Living',
         StartDate: '04/02/2026',
+        ResidentName: 'Ada Lovelace',
       }),
     );
     expect(updateRecordByIdMock).toHaveBeenCalledWith('Service_Table_API', 'vac-new', {
@@ -273,7 +315,7 @@ describe('reconcileResidentServiceSnapshot', () => {
       companyId: 10,
       residentId: 71703,
       communityId: 113,
-      payload: payload({ startDate: '2026-04-02' }),
+      payload: payload({ startDate: '2026-04-02', firstName: 'Ada', lastName: 'Lovelace' }),
     });
 
     expect(result).toBe('created');
@@ -287,6 +329,7 @@ describe('reconcileResidentServiceSnapshot', () => {
       expect.objectContaining({
         StartDate: '04/02/2026',
         ServiceType: 'Assisted Living',
+        ResidentName: 'Ada Lovelace',
       }),
     );
     expect(updateRecordByIdMock).toHaveBeenCalledWith('Service_Table_API', 'vac-1', {

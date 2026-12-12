@@ -153,6 +153,7 @@ describe('pushToCaspio new-table routing', () => {
         CUID: '259',
         CommunityName: 'Sunset Manor',
         ServiceType: 'Assisted Living',
+        ResidentName: 'John Doe',
       }),
     );
   });

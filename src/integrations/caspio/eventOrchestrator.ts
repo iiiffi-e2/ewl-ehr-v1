@@ -29,6 +29,7 @@ import {
   mapCommunityRecord,
   mapPatientRecord,
   mapServiceRecord,
+  residentNameFromRecords,
   redactForLogs,
   retainStoredPatientAddress,
 } from './caspioMapper.js';
@@ -826,6 +827,7 @@ async function createServiceRow(params: {
   residentId?: number;
   communityId?: number;
   source?: string;
+  residentName?: string;
 }): Promise<void> {
   const serviceRecord = mapServiceRecord({
     patientNumber: params.patientNumber,
@@ -836,6 +838,7 @@ async function createServiceRow(params: {
     serviceType: params.serviceType,
     startDate: params.startDate,
     endDate: params.endDate,
+    residentName: params.patientNumber ? params.residentName : undefined,
   });
   const { Service_ID, ...serviceRecordForWrite } = serviceRecord;
   const filters: Array<{ field: string; value: string | number | boolean }> = [
@@ -872,6 +875,18 @@ async function createServiceRow(params: {
     },
     'service_row_upserted',
   );
+}
+
+async function writeResidentNameOnRows(
+  rows: Array<{ id: string; record: { ResidentName?: unknown } }>,
+  residentName: string | undefined,
+): Promise<void> {
+  if (!residentName) return;
+  for (const row of rows) {
+    const current = typeof row.record.ResidentName === 'string' ? row.record.ResidentName.trim() : '';
+    if (current === residentName) continue;
+    await updateRecordById(env.CASPIO_SERVICE_TABLE_NAME, row.id, { ResidentName: residentName });
+  }
 }
 
 async function closeLatestServiceRow(params: {
@@ -1122,6 +1137,7 @@ async function applyRoomTransferServiceTable(params: {
   nextCommunityName?: string;
   nextCommunityGroup?: string;
   incomingServiceType: string | undefined;
+  residentName?: string;
 }): Promise<void> {
   await rememberResidentLifecycle(
     residentLifecycleKey(params.companyId, params.residentId),
@@ -1211,6 +1227,7 @@ async function applyRoomTransferServiceTable(params: {
       eventType: params.event.EventType,
       residentId: params.residentId,
       communityId: params.communityId,
+      residentName: params.residentName,
       source: 'room_transfer_new_room',
     });
   }
@@ -1224,6 +1241,9 @@ async function applyRoomTransferServiceTable(params: {
     communityId: params.communityId,
     source: 'room_transfer_destination_vacant',
   });
+  if (destinationAlreadyOpen) {
+    await writeResidentNameOnRows(destinationRows, params.residentName);
+  }
 
   logger.info(
     {
@@ -1371,6 +1391,11 @@ async function handleMoveInEvent(
       eventType: event.EventType,
       residentId,
       communityId,
+      residentName: residentNameFromRecords(
+        resident,
+        basicInfo,
+        event.NotificationData as Record<string, unknown> | undefined,
+      ),
       source: 'move_in',
     });
   }
@@ -1866,6 +1891,11 @@ async function handleUpdateEvent(
         nextCommunityName: patientRecord.CommunityName ?? communityContext.CommunityName,
         nextCommunityGroup: communityContext.CommunityGroup,
         incomingServiceType: classificationForService,
+        residentName: residentNameFromRecords(
+          resident,
+          basicInfo,
+          event.NotificationData as Record<string, unknown> | undefined,
+        ),
       });
     } else {
     const serviceRoomFallback =
@@ -1957,6 +1987,11 @@ async function handleUpdateEvent(
           eventType: event.EventType,
           residentId,
           communityId,
+          residentName: residentNameFromRecords(
+            resident,
+            basicInfo,
+            event.NotificationData as Record<string, unknown> | undefined,
+          ),
           source: 'update_event_insert_first_service',
         });
       } else {
@@ -2046,6 +2081,11 @@ async function handleUpdateEvent(
             eventType: event.EventType,
             residentId,
             communityId,
+            residentName: residentNameFromRecords(
+              resident,
+              basicInfo,
+              event.NotificationData as Record<string, unknown> | undefined,
+            ),
             source: 'update_event_classification_change',
           });
         } else if (!active) {
@@ -2061,9 +2101,24 @@ async function handleUpdateEvent(
             eventType: event.EventType,
             residentId,
             communityId,
+            residentName: residentNameFromRecords(
+              resident,
+              basicInfo,
+              event.NotificationData as Record<string, unknown> | undefined,
+            ),
             source: 'update_event_existing_closed_row',
           });
         } else if (!hasChanged) {
+          if (existingService.id && existingService.record) {
+            await writeResidentNameOnRows(
+              [{ id: existingService.id, record: existingService.record }],
+              residentNameFromRecords(
+                resident,
+                basicInfo,
+                event.NotificationData as Record<string, unknown> | undefined,
+              ),
+            );
+          }
           logger.info(
             {
               eventMessageId: event.EventMessageId,
@@ -2489,6 +2544,10 @@ export async function reconcileResidentServiceSnapshot(params: {
     return 'skipped_missing_cuid';
   }
   const serviceRoomNumber = matchedRoomNumber;
+  const residentName = residentNameFromRecords(
+    params.payload.data.resident as Record<string, unknown>,
+    params.payload.data.basicInfo as Record<string, unknown>,
+  );
 
   const classification = classificationFromPayload(params.payload);
   const openRows = (await listOpenServiceRowsForPatient({ patientNumber })).filter((row) =>
@@ -2570,8 +2629,11 @@ export async function reconcileResidentServiceSnapshot(params: {
         eventType,
         residentId: params.residentId,
         communityId: params.communityId,
+        residentName,
         source: 'backfill_room_transfer_new_room',
       });
+    } else {
+      await writeResidentNameOnRows(destinationRows, residentName);
     }
     await closeOpenVacantServiceRowForCuid({
       cuid: destinationCuid,
@@ -2589,6 +2651,7 @@ export async function reconcileResidentServiceSnapshot(params: {
     (row) => normalizeServiceType(row.record.ServiceType) === normalizeServiceType(incomingServiceType),
   );
   if (matchingDestination || (!classification && destinationRows.length > 0)) {
+    await writeResidentNameOnRows(destinationRows, residentName);
     return 'unchanged';
   }
 
@@ -2616,6 +2679,7 @@ export async function reconcileResidentServiceSnapshot(params: {
       eventType,
       residentId: params.residentId,
       communityId: params.communityId,
+      residentName,
       source: 'backfill_service_change_open',
     });
     return 'service_changed';
@@ -2633,6 +2697,7 @@ export async function reconcileResidentServiceSnapshot(params: {
     eventType,
     residentId: params.residentId,
     communityId: params.communityId,
+    residentName,
     source: 'backfill_service_create',
   });
   await closeOpenVacantServiceRowForCuid({

@@ -13,6 +13,7 @@ import {
   mapCommunityRecord,
   mapPatientRecord,
   mapServiceRecord,
+  residentNameFromRecords,
   redactForLogs,
   retainStoredPatientAddress,
 } from './caspioMapper.js';
@@ -168,6 +169,10 @@ export async function pushToCaspio(
         endDate: patientRecord.Service_End_Date,
         communityName: patientRecord.CommunityName,
         communityGroup: communityRecord.CommunityGroup,
+        residentName: residentNameFromRecords(
+          payload.data.resident as Record<string, unknown>,
+          payload.data.basicInfo as Record<string, unknown>,
+        ),
       });
 
       await caspioRequestWithRetry(() =>

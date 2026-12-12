@@ -132,6 +132,7 @@ export type ServiceTableApiRecord = {
   EndDate?: string;
   CommunityName?: string;
   CommunityGroup?: string;
+  ResidentName?: string;
 };
 
 export type OffPremHistoryTableRecord = {
@@ -633,6 +634,24 @@ function blankToUndefined(value: string | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function residentNameFromRecords(
+  ...records: Array<Record<string, unknown> | undefined | null>
+): string | undefined {
+  let firstName: string | undefined;
+  let lastName: string | undefined;
+  for (const record of records) {
+    if (!record) continue;
+    firstName =
+      firstName ??
+      getStringValue(record, ['FirstName', 'firstName', 'residentFirstName', 'ResidentFirstName']);
+    lastName =
+      lastName ??
+      getStringValue(record, ['LastName', 'lastName', 'residentLastName', 'ResidentLastName']);
+  }
+  const name = [firstName, lastName].filter((part) => part && part.trim().length > 0).join(' ').trim();
+  return name.length > 0 ? name : undefined;
+}
+
 export function mapServiceRecord(params: {
   patientNumber?: string | number;
   cuid?: string;
@@ -642,6 +661,7 @@ export function mapServiceRecord(params: {
   endDate?: string;
   communityName?: string;
   communityGroup?: string;
+  residentName?: string;
   serviceId?: string;
 }): ServiceTableApiRecord {
   const patientNumber = params.patientNumber !== undefined ? String(params.patientNumber) : undefined;
@@ -662,6 +682,7 @@ export function mapServiceRecord(params: {
     EndDate: params.endDate,
     CommunityName: params.communityName,
     CommunityGroup: params.communityGroup,
+    ResidentName: params.residentName,
   });
 }
 

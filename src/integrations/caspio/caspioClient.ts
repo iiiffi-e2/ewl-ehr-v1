@@ -34,6 +34,7 @@ export type ServiceTableRecord = {
   // Legacy service column name kept for reading older rows during transition.
   Room?: string;
   ServiceType?: string;
+  ResidentName?: string;
   StartDate?: string;
   EndDate?: string;
   CommunityName?: string;

@@ -73,6 +73,8 @@ describe('eventOrchestrator service-table scenarios', () => {
         Classification: 'Assisted Living',
         ProductType: 'Assisted Living',
         PhysicalMoveInDate: '2026-01-10',
+        FirstName: 'Ada',
+        LastName: 'Lovelace',
       },
       basicInfo: {},
       insurance: [],
@@ -139,6 +141,7 @@ describe('eventOrchestrator service-table scenarios', () => {
         CommunityName: 'Test Community',
         ServiceType: 'Assisted Living',
         StartDate: '01/10/2026',
+        ResidentName: 'Ada Lovelace',
       }),
     );
   });

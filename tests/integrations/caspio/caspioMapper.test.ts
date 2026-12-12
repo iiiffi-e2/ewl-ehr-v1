@@ -5,6 +5,7 @@ import {
   mapOffPremStartEpisode,
   mapPatientRecord,
   mapServiceRecord,
+  residentNameFromRecords,
   redactForLogs,
   retainStoredPatientAddress,
 } from '../../../src/integrations/caspio/caspioMapper.js';
@@ -293,6 +294,35 @@ describe('caspioMapper new table mappings', () => {
     expect(record.FamilyContact1Name).toBe('Jane Doe');
     expect(record.FamilyContact1Relationship).toBe('Spouse');
     expect(record.FamilyContact2Name).toBeNull();
+  });
+
+  it('builds a resident name from first and last name fields', () => {
+    expect(
+      residentNameFromRecords(
+        { firstName: 'Ada' },
+        { residentLastName: 'Lovelace' },
+      ),
+    ).toBe('Ada Lovelace');
+  });
+
+  it('writes ResidentName from the resident first and last name', () => {
+    const record = mapServiceRecord({
+      patientNumber: '12345',
+      cuid: '259',
+      serviceType: 'Assisted Living',
+      startDate: '2024-01-01',
+      residentName: 'Ada Lovelace',
+    });
+    expect(record.ResidentName).toBe('Ada Lovelace');
+  });
+
+  it('omits ResidentName when the service row has no resident', () => {
+    const record = mapServiceRecord({
+      cuid: '259',
+      serviceType: 'Vacant',
+      startDate: '2024-01-01',
+    });
+    expect(record.ResidentName).toBeUndefined();
   });
 
   it('generates deterministic Service_ID when one is not provided', () => {
