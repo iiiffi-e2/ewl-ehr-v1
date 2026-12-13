@@ -100,7 +100,10 @@ function stripPremFieldsFromPatch(patch: Partial<CarePatientTableApiRecord>): vo
 }
 
 function getPatientRoomNumber(record?: CarePatientTableApiRecord): string | undefined {
-  return record?.RoomNumber ?? record?.ApartmentNumber;
+  const value = record?.RoomNumber ?? record?.ApartmentNumber;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string') return value;
+  return undefined;
 }
 
 function applyPreferredRoomFromEvent(
@@ -1035,6 +1038,63 @@ async function ensureOpenRoomVacant(params: {
   });
 }
 
+function readServiceRowCuid(record: { CUID?: string; [key: string]: unknown } | undefined): string | undefined {
+  const value = record?.CUID ?? record?.cuid;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  return undefined;
+}
+
+function readServiceRowRoom(record: { RoomNumber?: string; [key: string]: unknown } | undefined): string | undefined {
+  const value = record?.RoomNumber ?? record?.Room ?? record?.roomNumber ?? record?.room;
+  if (typeof value === 'number' && Number.isFinite(value)) return normalizeRoomIdentifier(String(value));
+  if (typeof value === 'string') return normalizeRoomIdentifier(value);
+  return undefined;
+}
+
+/**
+ * Rooms the resident is leaving. A CUID change is one signal. An open service row on a
+ * different CUID is the other: the patient row may already show the new room when an earlier
+ * update moved it, or the old-room community lookup may miss, and the Intervene line stays open.
+ */
+async function roomsLeftBehindOnMove(params: {
+  event: AlisEvent;
+  patientNumber: string;
+  destinationCuid: string;
+  previousCuid?: string;
+  previousRoom?: string;
+}): Promise<Array<{ cuid: string; roomNumber?: string }>> {
+  const roomMove =
+    ROOM_NOTIFICATION_PRIORITY_EVENT_TYPES.has(params.event.EventType) ||
+    hasRoomMovementData(params.event);
+  const cuidChanged = Boolean(params.previousCuid && params.previousCuid !== params.destinationCuid);
+  if (!roomMove && !cuidChanged) return [];
+
+  const rooms = new Map<string, { cuid: string; roomNumber?: string }>();
+  const remember = (cuid: string | undefined, roomNumber: string | undefined) => {
+    if (!cuid || cuid === params.destinationCuid) return;
+    const existing = rooms.get(cuid);
+    if (!existing) {
+      rooms.set(cuid, { cuid, roomNumber });
+      return;
+    }
+    if (!existing.roomNumber && roomNumber) existing.roomNumber = roomNumber;
+  };
+
+  if (roomMove) {
+    const openRows = await listOpenServiceRowsForPatient({ patientNumber: params.patientNumber });
+    for (const row of openRows) {
+      remember(readServiceRowCuid(row.record), readServiceRowRoom(row.record));
+    }
+  }
+  remember(params.previousCuid, params.previousRoom);
+  if (rooms.size === 1 && params.previousRoom) {
+    const only = [...rooms.values()][0];
+    if (only && !only.roomNumber) only.roomNumber = params.previousRoom;
+  }
+  return [...rooms.values()];
+}
+
 /**
  * Service rows are keyed by PatientNumber + CUID. CUID is resolved from the Caspio community
  * table by (CommunityId, CommunityName, room number). Data model: each room has a distinct CUID—two rooms
@@ -1043,8 +1103,10 @@ async function ensureOpenRoomVacant(params: {
  *
  * For `resident.room_changed`, use NotificationData `UnassignedRoom` / `AssignedRoom` to
  * resolve old vs new CUID from the community table; fall back to the stored patient row when
- * the payload omits a room. Close the open row on the old CUID, insert a room Vacant line on
- * the old CUID (no PatientNumber), then open the resident’s active service line on the new CUID.
+ * the payload omits a room. Also close any open resident service row whose CUID is not the
+ * destination, including when the patient row was already moved and the old-room lookup misses.
+ * Close those rows, insert a room Vacant line on each old CUID (no PatientNumber), then open
+ * the resident’s active service line on the new CUID.
  */
 async function applyRoomTransferServiceTable(params: {
   event: AlisEvent;
@@ -1056,6 +1118,7 @@ async function applyRoomTransferServiceTable(params: {
   previousCuid: string;
   nextCuid: string;
   previousRoom?: string;
+  oldRooms?: Array<{ cuid: string; roomNumber?: string }>;
   nextCommunityName?: string;
   nextCommunityGroup?: string;
   incomingServiceType: string | undefined;
@@ -1087,26 +1150,32 @@ async function applyRoomTransferServiceTable(params: {
   const resolvedServiceType =
     incomingServiceType ?? SERVICE_LINE_UNASSIGNED_CLASSIFICATION;
 
-  const previousRoomTrimmed = normalizeRoomIdentifier(params.previousRoom);
-  const oldRoomEnrichment = previousRoomTrimmed
-    ? await getCommunityEnrichment(params.communityId, previousRoomTrimmed, params.nextCommunityName)
-    : undefined;
+  const oldRooms = (
+    params.oldRooms && params.oldRooms.length > 0
+      ? params.oldRooms
+      : [{ cuid: params.previousCuid, roomNumber: params.previousRoom }]
+  ).filter((room) => room.cuid.length > 0 && room.cuid !== params.nextCuid);
 
-  await closeLatestServiceRow({
-    companyId: params.companyId,
-    patientNumber: params.patientNumber,
-    cuid: params.previousCuid,
-    endDate: boundaryDate,
-    eventMessageId: params.event.EventMessageId,
-    eventType: params.event.EventType,
-    residentId: params.residentId,
-    communityId: params.communityId,
-    source: 'room_transfer_close_old',
-  });
+  for (const oldRoom of oldRooms) {
+    const previousRoomTrimmed = normalizeRoomIdentifier(oldRoom.roomNumber);
+    const oldRoomEnrichment = previousRoomTrimmed
+      ? await getCommunityEnrichment(params.communityId, previousRoomTrimmed, params.nextCommunityName)
+      : undefined;
 
-  if (previousRoomTrimmed) {
+    await closeLatestServiceRow({
+      companyId: params.companyId,
+      patientNumber: params.patientNumber,
+      cuid: oldRoom.cuid,
+      endDate: boundaryDate,
+      eventMessageId: params.event.EventMessageId,
+      eventType: params.event.EventType,
+      residentId: params.residentId,
+      communityId: params.communityId,
+      source: 'room_transfer_close_old',
+    });
+
     await ensureOpenRoomVacant({
-      cuid: params.previousCuid,
+      cuid: oldRoom.cuid,
       communityName: oldRoomEnrichment?.CommunityName ?? undefined,
       communityGroup: oldRoomEnrichment?.CommunityGroup,
       roomNumber: previousRoomTrimmed,
@@ -1117,33 +1186,34 @@ async function applyRoomTransferServiceTable(params: {
       communityId: params.communityId,
       source: 'room_transfer_old_room_vacant',
     });
-  } else {
-    logger.warn(
-      {
-        eventMessageId: params.event.EventMessageId,
-        eventType: params.event.EventType,
-        residentId: params.residentId,
-        communityId: params.communityId,
-        previousCuid: params.previousCuid,
-      },
-      'room_transfer_old_room_vacant_skipped_missing_previous_room',
-    );
   }
 
-  await createServiceRow({
+  const destinationRows = await listOpenServiceRowsForPatient({
     patientNumber: params.patientNumber,
     cuid: params.nextCuid,
-    communityName: params.nextCommunityName,
-    communityGroup: params.nextCommunityGroup,
-    roomNumber: normalizeRoomIdentifier(extractAssignedRoom(params.event) ?? extractRoomNumber(params.event)),
-    serviceType: resolvedServiceType,
-    startDate: boundaryDate,
-    eventMessageId: params.event.EventMessageId,
-    eventType: params.event.EventType,
-    residentId: params.residentId,
-    communityId: params.communityId,
-    source: 'room_transfer_new_room',
   });
+  const destinationAlreadyOpen = destinationRows.some((row) => {
+    const rowCuid = readServiceRowCuid(row.record);
+    if (!rowCuid || rowCuid !== params.nextCuid) return false;
+    const serviceType = typeof row.record.ServiceType === 'string' ? row.record.ServiceType : undefined;
+    return normalizeServiceType(serviceType) === normalizeServiceType(resolvedServiceType);
+  });
+  if (!destinationAlreadyOpen) {
+    await createServiceRow({
+      patientNumber: params.patientNumber,
+      cuid: params.nextCuid,
+      communityName: params.nextCommunityName,
+      communityGroup: params.nextCommunityGroup,
+      roomNumber: normalizeRoomIdentifier(extractAssignedRoom(params.event) ?? extractRoomNumber(params.event)),
+      serviceType: resolvedServiceType,
+      startDate: boundaryDate,
+      eventMessageId: params.event.EventMessageId,
+      eventType: params.event.EventType,
+      residentId: params.residentId,
+      communityId: params.communityId,
+      source: 'room_transfer_new_room',
+    });
+  }
 
   await closeOpenVacantServiceRowForCuid({
     cuid: params.nextCuid,
@@ -1164,7 +1234,10 @@ async function applyRoomTransferServiceTable(params: {
       patientNumber: params.patientNumber,
       previousCuid: params.previousCuid,
       nextCuid: params.nextCuid,
-      previousRoom: previousRoomTrimmed ?? null,
+      previousRooms: oldRooms.map((room) => ({
+        cuid: room.cuid,
+        roomNumber: normalizeRoomIdentifier(room.roomNumber) ?? null,
+      })),
       serviceType: resolvedServiceType,
     },
     'room_transfer_service_completed',
@@ -1705,8 +1778,13 @@ async function handleUpdateEvent(
   );
   const previousCuid =
     previousCuidFromUnassignedRoom ?? trimNonEmpty(existing.record?.CUID);
+  const destinationRoom =
+    normalizeRoomIdentifier(extractAssignedRoom(event) ?? extractRoomNumber(event)) ??
+    normalizeRoomIdentifier(getPatientRoomNumber(patientRecord));
+  const storedRoom = normalizeRoomIdentifier(getPatientRoomNumber(existing.record));
   const previousRoom =
-    normalizeRoomIdentifier(unassignedRoomStr) ?? normalizeRoomIdentifier(getPatientRoomNumber(existing.record));
+    normalizeRoomIdentifier(unassignedRoomStr) ??
+    (storedRoom && storedRoom !== destinationRoom ? storedRoom : undefined);
   const nextCuid = trimNonEmpty(patientRecord.CUID);
   const isCuidRoomTransfer = Boolean(
     previousCuid && nextCuid && previousCuid !== nextCuid,
@@ -1763,22 +1841,33 @@ async function handleUpdateEvent(
         'update_event_service_skipped_patient_moved_out',
       );
     }
-  } else if (isCuidRoomTransfer && previousCuid && nextCuid) {
-    await applyRoomTransferServiceTable({
-      event,
-      companyId,
-      companyKey,
-      residentId,
-      communityId,
-      patientNumber: String(residentId),
-      previousCuid: previousCuid,
-      nextCuid: nextCuid,
-      previousRoom,
-      nextCommunityName: patientRecord.CommunityName ?? communityContext.CommunityName,
-      nextCommunityGroup: communityContext.CommunityGroup,
-      incomingServiceType: classificationForService,
-    });
   } else {
+    const oldRooms = nextCuid
+      ? await roomsLeftBehindOnMove({
+          event,
+          patientNumber: String(residentId),
+          destinationCuid: nextCuid,
+          previousCuid,
+          previousRoom,
+        })
+      : [];
+    if (nextCuid && oldRooms.length > 0) {
+      await applyRoomTransferServiceTable({
+        event,
+        companyId,
+        companyKey,
+        residentId,
+        communityId,
+        patientNumber: String(residentId),
+        previousCuid: oldRooms[0]?.cuid ?? nextCuid,
+        nextCuid,
+        previousRoom: oldRooms[0]?.roomNumber ?? previousRoom,
+        oldRooms,
+        nextCommunityName: patientRecord.CommunityName ?? communityContext.CommunityName,
+        nextCommunityGroup: communityContext.CommunityGroup,
+        incomingServiceType: classificationForService,
+      });
+    } else {
     const serviceRoomFallback =
       normalizeRoomIdentifier(getPatientRoomNumber(patientRecord)) ??
       normalizeRoomIdentifier(getPatientRoomNumber(existing.record));
@@ -1991,6 +2080,7 @@ async function handleUpdateEvent(
           );
         }
       }
+    }
     }
   }
 

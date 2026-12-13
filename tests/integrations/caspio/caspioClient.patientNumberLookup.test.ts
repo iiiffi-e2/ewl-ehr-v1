@@ -85,6 +85,87 @@ describe('caspioClient patient number exact matching', () => {
     expect(noMatch.id).toBeUndefined();
   });
 
+  it('does not retry a SqlServerError 400 without paging', async () => {
+    const axios = require('axios');
+    (axios.isAxiosError as jest.Mock).mockImplementation((err: unknown) => {
+      return Boolean(err && typeof err === 'object' && 'isAxiosError' in (err as Record<string, unknown>));
+    });
+
+    const mockAuthPost = jest.fn().mockResolvedValue({
+      data: {
+        access_token: 'token-1',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      },
+    });
+    const conversionError = {
+      isAxiosError: true,
+      response: {
+        status: 400,
+        data: {
+          Code: 'SqlServerError',
+          Message: "Conversion failed when converting the nvarchar value '05052025-01' to data type int.",
+        },
+      },
+    };
+    const mockApiGet = jest.fn().mockRejectedValue(conversionError);
+
+    const { createHttpClient } = require('../../../src/config/axios.js');
+    createHttpClient
+      .mockImplementationOnce(() => ({ post: mockAuthPost }))
+      .mockImplementationOnce(() => ({ get: mockApiGet, post: jest.fn(), put: jest.fn() }));
+
+    const { findByPatientNumber } = await import('../../../src/integrations/caspio/caspioClient.js');
+
+    await expect(findByPatientNumber('Service_Table_API', '512912')).rejects.toMatchObject({
+      response: { status: 400 },
+    });
+    expect(mockApiGet).toHaveBeenCalledTimes(1);
+    expect(String(mockApiGet.mock.calls[0][0])).toContain('q.pageNumber=');
+  });
+
+  it('retries an unpaged query when a non-SQL 400 rejects paging parameters', async () => {
+    const axios = require('axios');
+    (axios.isAxiosError as jest.Mock).mockImplementation((err: unknown) => {
+      return Boolean(err && typeof err === 'object' && 'isAxiosError' in (err as Record<string, unknown>));
+    });
+
+    const mockAuthPost = jest.fn().mockResolvedValue({
+      data: {
+        access_token: 'token-1',
+        expires_in: 3600,
+        token_type: 'Bearer',
+      },
+    });
+    const pagingError = {
+      isAxiosError: true,
+      response: {
+        status: 400,
+        data: { Message: 'q.pageNumber is not supported' },
+      },
+    };
+    const mockApiGet = jest
+      .fn()
+      .mockRejectedValueOnce(pagingError)
+      .mockResolvedValueOnce({
+        data: [{ PK_ID: 2, PatientNumber: '71667' }],
+      });
+
+    const { createHttpClient } = require('../../../src/config/axios.js');
+    createHttpClient
+      .mockImplementationOnce(() => ({ post: mockAuthPost }))
+      .mockImplementationOnce(() => ({ get: mockApiGet, post: jest.fn(), put: jest.fn() }));
+
+    const { findByPatientNumber } = await import('../../../src/integrations/caspio/caspioClient.js');
+
+    const result = await findByPatientNumber('CarePatientTable_API', '71667');
+    expect(result.found).toBe(true);
+    expect(result.id).toBe('2');
+    expect(mockApiGet).toHaveBeenCalledTimes(2);
+    expect(String(mockApiGet.mock.calls[0][0])).toContain('q.pageNumber=');
+    expect(String(mockApiGet.mock.calls[1][0])).not.toContain('q.pageNumber=');
+  });
+
   it('finds exact PatientNumber across paged where results', async () => {
     const mockAuthPost = jest.fn().mockResolvedValue({
       data: {

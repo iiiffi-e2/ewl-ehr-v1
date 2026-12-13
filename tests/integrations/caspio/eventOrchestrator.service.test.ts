@@ -1595,6 +1595,105 @@ describe('eventOrchestrator service-table scenarios', () => {
     );
   });
 
+  it('room change writes a Vacant line for the old room when the patient row is already on the new room', async () => {
+    findRecordByFieldsMock.mockResolvedValueOnce({
+      found: true,
+      id: 'patient-1',
+      record: {
+        PatientNumber: '70508',
+        CUID: '222',
+        RoomNumber: '2',
+        CommunityName: 'Test Community',
+      },
+    });
+    getCommunityEnrichmentMock.mockImplementation((_communityId: number, room?: string | number | null) => {
+      const normalized = room != null ? String(room).trim() : '';
+      if (normalized === '2') {
+        return Promise.resolve({ CUID: '222', CommunityName: 'Test Community', CommunityGroup: 'Wing' });
+      }
+      return Promise.resolve({ CommunityName: 'Test Community' });
+    });
+    fetchAllResidentDataMock.mockResolvedValueOnce({
+      resident: {
+        Classification: 'Intervene 12',
+        ProductType: 'Intervene 12',
+        PhysicalMoveInDate: '2026-01-10',
+      },
+      basicInfo: {},
+      insurance: [],
+      roomAssignments: [{ RoomNumber: '2', IsPrimary: true, IsActiveAssignment: true }],
+      diagnosesAndAllergies: [],
+      contacts: [],
+      community: { CommunityName: 'Test Community' },
+    });
+    findActiveOrLatestServiceRowMock.mockResolvedValue({ found: false });
+    listOpenServiceRowsForPatientMock.mockImplementation(async ({ cuid }: { cuid?: string }) => {
+      if (cuid && cuid !== '111') return [];
+      return [
+        {
+          id: 'svc-room-1',
+          record: {
+            ServiceType: 'Intervene 12',
+            StartDate: '2026-01-10',
+            CUID: '111',
+            RoomNumber: '1',
+            PatientNumber: '70508',
+          },
+        },
+      ];
+    });
+
+    await handleAlisEvent(
+      {
+        CompanyKey: 'appstoresandbox',
+        CommunityId: 113,
+        EventType: 'resident.room_changed',
+        EventMessageId: 'evt-room-change-already-moved',
+        EventMessageDate: '2026-06-01T15:00:00Z',
+        NotificationData: {
+          ResidentId: 70508,
+          AssignedRoom: '2',
+          UnassignedRoom: '1',
+        },
+      },
+      10,
+      'appstoresandbox',
+    );
+
+    const boundaryDate = '06/01/2026 11:00:00';
+    expect(updateRecordByIdMock).toHaveBeenCalledWith('Service_Table_API', 'svc-room-1', {
+      EndDate: boundaryDate,
+    });
+    expect(upsertByFieldsMock).toHaveBeenCalledWith(
+      'Service_Table_API',
+      expect.arrayContaining([
+        { field: 'CUID', value: '111' },
+        { field: 'ServiceType', value: 'Vacant' },
+      ]),
+      expect.objectContaining({
+        CUID: '111',
+        RoomNumber: '1',
+        ServiceType: 'Vacant',
+        StartDate: boundaryDate,
+      }),
+    );
+    expect(upsertByFieldsMock).toHaveBeenCalledWith(
+      'Service_Table_API',
+      expect.arrayContaining([
+        { field: 'CUID', value: '222' },
+        { field: 'PatientNumber', value: '70508' },
+        { field: 'ServiceType', value: 'Intervene 12' },
+      ]),
+      expect.objectContaining({
+        PatientNumber: '70508',
+        CUID: '222',
+        RoomNumber: '2',
+        ServiceType: 'Intervene 12',
+        StartDate: boundaryDate,
+      }),
+    );
+  });
+
   it('does not overwrite On_Prem/Off_Prem from API when an open off-prem episode exists', async () => {
     findOpenOffPremEpisodeMock.mockResolvedValueOnce({
       found: true,
