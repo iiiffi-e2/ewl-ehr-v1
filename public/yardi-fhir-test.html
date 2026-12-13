@@ -409,7 +409,7 @@
         <button type="button" id="runSyncButton">Run Yardi Pull</button>
         <button type="button" class="secondary" id="runFullPullButton">Run Full Pull</button>
       </div>
-      <p class="muted">Full pull runs every community in Poll Targets and uses the checkboxes above.</p>
+      <p class="muted">Full pull runs every community in Poll Targets, one organization at a time, and uses the checkboxes above. Each community requests only its active patients.</p>
       <div id="syncOutput" class="output">No sync run yet.</div>
       <div id="syncDetails"></div>
     </section>
@@ -867,7 +867,13 @@
         return;
       }
 
-      syncOutput.textContent = state === 'completed' ? 'Full pull completed' : 'Full pull failed';
+      const summaries = Array.isArray(data.returnValue) ? data.returnValue : [];
+      const hasErrors = summaries.some(
+        (summary) => Array.isArray(summary.errors) && summary.errors.length > 0,
+      );
+      syncOutput.textContent = state === 'completed'
+        ? (hasErrors ? 'Full pull finished with errors' : 'Full pull completed')
+        : 'Full pull failed';
       const failure = data.failedReason
         ? `<div class="error-banner">${escapeHtml(data.failedReason)}</div>`
         : '';
@@ -1043,6 +1049,7 @@ CUID: ${escapeHtml(patient.cuid || '—')}${detail ? `\n${escapeHtml(detail)}` :
       if (preset === 'encounters') {
         requestPath.value = '/Encounter';
         requestParams.value = renderJson({
+          organization: organizationId.value || '32-1',
           date: `gt${encounterSince.value || todayStr}`,
           _count: '5',
           _sort: '-date',

@@ -79,7 +79,7 @@ Organization id is required. Facility id cannot be used here.
 3. In **FHIR Request**, send `GET /Organization` with `{ "_count": "400" }`. Use the `id` on the organization with this community's name.
 4. Send `GET /Patient` with `{ "organization": "<that id>", "active": "true", "_count": "400" }`. That list is limited to the organization.
 
-**Run Yardi Pull** also adds every patient with an encounter since the last cursor, from every facility on the FHIR connection. Use it to read `roomNumber` only after you can tell those extra patients apart from this community. Leave **Skip Caspio** checked. The pull requires the company key from step 1. The community id can be the number from step 2.
+**Run Yardi Pull** lists `Patient?active=true` for that organization only, then encounters for the same organization since the last cursor. It does not search every facility on the connection. **Run Full Pull** repeats that, one organization at a time. Leave **Skip Caspio** checked. The pull requires the company key from step 1. The community id can be the number from step 2.
 
 ## 4. Environment variables
 

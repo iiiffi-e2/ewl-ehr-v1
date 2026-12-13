@@ -7,6 +7,19 @@ import { logger } from '../../config/logger.js';
 import type { FhirBundle, FhirPatient, YardiFhirPatientBundle } from './yardiFhirTypes.js';
 
 const MAX_PAGE_SIZE = 400;
+const FHIR_REQUEST_TIMEOUT_MS = 60_000;
+const FHIR_SEARCH_ATTEMPTS = 3;
+const FHIR_RETRY_DELAY_MS = 400;
+
+export class YardiFhirSearchTruncatedError extends Error {
+  readonly pages: FhirBundle[];
+
+  constructor(message: string, pages: FhirBundle[]) {
+    super(message);
+    this.name = 'YardiFhirSearchTruncatedError';
+    this.pages = pages;
+  }
+}
 
 export class YardiFhirClient {
   private token: string | null = null;
@@ -39,6 +52,7 @@ export class YardiFhirClient {
     if (!this.fhirHttp) {
       this.fhirHttp = createHttpClient({
         baseURL: this.apiBaseUrl,
+        timeout: FHIR_REQUEST_TIMEOUT_MS,
         headers: {
           Authorization: `Bearer ${this.token}`,
           Accept: 'application/fhir+json',
@@ -54,10 +68,8 @@ export class YardiFhirClient {
       return emptyFhirBundle();
     }
 
-    const http = await this.getAuthorizedClient();
     try {
-      const response = await http.get<FhirBundle>(path, { params: compactParams(params) });
-      return response.data;
+      return await this.getBundleWithRetry(path, compactParams(params));
     } catch (error) {
       if (resourceName && isUnsupportedFhirResource(error)) {
         this.unsupportedResources.add(resourceName);
@@ -78,13 +90,33 @@ export class YardiFhirClient {
     const pages: FhirBundle[] = [];
     let offset = 0;
     const pageSize = Math.min(Number(params._count ?? MAX_PAGE_SIZE), MAX_PAGE_SIZE);
+    const seenPages = new Set<string>();
 
     while (true) {
-      const bundle = await this.searchBundle(path, {
-        ...params,
-        _count: pageSize,
-        _getpagesoffset: offset,
-      });
+      let bundle: FhirBundle;
+      try {
+        bundle = await this.searchBundle(path, {
+          ...params,
+          _count: pageSize,
+          _getpagesoffset: offset,
+        });
+      } catch (error) {
+        if (pages.length > 0 && isRetryableFhirError(error)) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new YardiFhirSearchTruncatedError(message, pages);
+        }
+        throw error;
+      }
+
+      const signature = fhirPageSignature(bundle);
+      if (signature && seenPages.has(signature)) {
+        logger.warn({ path, offset }, 'yardi_fhir_page_repeated');
+        throw new YardiFhirSearchTruncatedError(
+          `FHIR search for ${path} repeated a page at offset ${offset}`,
+          pages,
+        );
+      }
+      if (signature) seenPages.add(signature);
       pages.push(bundle);
 
       const entryCount = bundle.entry?.length ?? 0;
@@ -114,17 +146,23 @@ export class YardiFhirClient {
   }
 
   async listActivePatientIds(organizationId: string): Promise<string[]> {
+    const organization = requireOrganizationId(organizationId);
     const bundles = await this.searchAllPages('/Patient', {
-      organization: organizationId,
+      organization,
       active: 'true',
       _count: MAX_PAGE_SIZE,
     });
     return collectPatientIdsFromBundles(bundles);
   }
 
-  async listEncounterPatientIdsSince(sinceIsoDate: string): Promise<string[]> {
+  async listEncounterPatientIdsSince(
+    sinceIsoDate: string,
+    organizationId: string,
+  ): Promise<string[]> {
+    const organization = requireOrganizationId(organizationId);
     const datePrefix = sinceIsoDate.slice(0, 10);
     const bundles = await this.searchAllPages('/Encounter', {
+      organization,
       date: `gt${datePrefix}`,
       _count: MAX_PAGE_SIZE,
     });
@@ -220,10 +258,75 @@ export class YardiFhirClient {
     this.tokenExpiresAt = now + expiresIn * 1000;
     this.fhirHttp = null;
   }
+
+  private async getBundleWithRetry(
+    path: string,
+    params: Record<string, string | number>,
+  ): Promise<FhirBundle> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= FHIR_SEARCH_ATTEMPTS; attempt += 1) {
+      try {
+        const http = await this.getAuthorizedClient();
+        const response = await http.get<FhirBundle>(path, { params });
+        return response.data;
+      } catch (error) {
+        lastError = error;
+        if (!isRetryableFhirError(error) || attempt === FHIR_SEARCH_ATTEMPTS) {
+          throw error;
+        }
+        logger.warn(
+          {
+            path,
+            attempt,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          'yardi_fhir_search_retry',
+        );
+        await delay(FHIR_RETRY_DELAY_MS * attempt);
+      }
+    }
+    throw lastError;
+  }
 }
 
 function emptyFhirBundle(): FhirBundle {
   return { resourceType: 'Bundle', type: 'searchset', total: 0, entry: [] };
+}
+
+function requireOrganizationId(organizationId: string): string {
+  const organization = organizationId.trim();
+  if (!organization) {
+    throw new Error('organizationId is required for a Yardi FHIR search');
+  }
+  return organization;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export function isRetryableFhirError(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  if (error.code === 'ECONNABORTED' || error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT') {
+    return true;
+  }
+  if (!error.response) return true;
+  const status = error.response.status;
+  return status === 429 || status >= 500;
+}
+
+function fhirPageSignature(bundle: FhirBundle): string {
+  const entries = bundle.entry ?? [];
+  if (entries.length === 0) return '';
+  return entries
+    .map((entry) => {
+      const resource = entry.resource;
+      const id = resource && typeof resource.id === 'string' ? resource.id : '';
+      return entry.fullUrl || id;
+    })
+    .join('\n');
 }
 
 function fhirResourceName(path: string): string {
@@ -255,7 +358,7 @@ function compactParams(
   return result;
 }
 
-function collectPatientIdsFromBundles(bundles: FhirBundle[]): string[] {
+export function collectPatientIdsFromBundles(bundles: FhirBundle[]): string[] {
   const ids = new Set<string>();
   for (const bundle of bundles) {
     for (const entry of bundle.entry ?? []) {
@@ -268,7 +371,7 @@ function collectPatientIdsFromBundles(bundles: FhirBundle[]): string[] {
   return [...ids];
 }
 
-function collectPatientIdsFromEncounterBundles(bundles: FhirBundle[]): string[] {
+export function collectPatientIdsFromEncounterBundles(bundles: FhirBundle[]): string[] {
   const ids = new Set<string>();
   for (const bundle of bundles) {
     for (const entry of bundle.entry ?? []) {

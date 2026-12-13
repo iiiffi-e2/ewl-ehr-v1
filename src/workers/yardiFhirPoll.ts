@@ -95,15 +95,46 @@ async function processJob(job: Job<YardiFhirPollJobData>): Promise<YardiFhirSync
 
   const summaries: YardiFhirSyncSummary[] = [];
   for (const target of targets) {
-    summaries.push(
-      await runYardiFhirSyncForTarget(target, {
-        cursorStore,
-        skipCaspio: job.data.skipCaspio,
-        skipService: job.data.skipService,
-      }),
-    );
+    try {
+      summaries.push(
+        await runYardiFhirSyncForTarget(target, {
+          cursorStore,
+          skipCaspio: job.data.skipCaspio,
+          skipService: job.data.skipService,
+        }),
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error(
+        {
+          jobId: job.id,
+          companyKey: target.companyKey,
+          communityId: target.communityId,
+          organizationId: target.organizationId,
+          error: message,
+        },
+        'yardi_fhir_poll_target_failed',
+      );
+      summaries.push(failedTargetSummary(target, message));
+    }
   }
   return summaries;
+}
+
+function failedTargetSummary(target: YardiFhirPollTarget, message: string): YardiFhirSyncSummary {
+  const now = new Date().toISOString();
+  return {
+    companyKey: target.companyKey,
+    communityId: target.communityId,
+    organizationId: target.organizationId,
+    startedAt: now,
+    completedAt: now,
+    patientsDiscovered: 0,
+    patientsProcessed: 0,
+    patientsSucceeded: 0,
+    patientsFailed: 0,
+    errors: [{ patientId: '(community)', message }],
+  };
 }
 
 function resolveTargets(data: YardiFhirPollJobData): YardiFhirPollTarget[] {

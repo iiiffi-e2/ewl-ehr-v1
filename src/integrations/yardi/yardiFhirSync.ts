@@ -14,7 +14,13 @@ import {
 } from '../caspio/caspioCommunityEnrichment.js';
 import { mapServiceRecord } from '../caspio/caspioMapper.js';
 import { syncYardiCarePlanServiceForPatient } from './yardiCarePlanService.js';
-import { YardiFhirClient } from './yardiFhirClient.js';
+import {
+  collectPatientIdsFromBundles,
+  collectPatientIdsFromEncounterBundles,
+  isRetryableFhirError,
+  YardiFhirClient,
+  YardiFhirSearchTruncatedError,
+} from './yardiFhirClient.js';
 import {
   extractYardiCommunityNameFromPatient,
   formatYardiDiagnosisList,
@@ -90,13 +96,17 @@ export async function runYardiFhirSyncForTarget(
     new Date(Date.now() - env.YARDI_FHIR_POLL_INTERVAL_MS).toISOString().slice(0, 10);
 
   const patientIds = new Set<string>();
-  const [activePatientIds, encounterPatientIds] = await Promise.all([
-    client.listActivePatientIds(target.organizationId),
-    client.listEncounterPatientIdsSince(sinceDate),
-  ]);
+  const activePatients = await discoverActivePatients(client, target.organizationId);
+  const encounterPatients = await discoverEncounterPatients(client, target.organizationId, sinceDate);
 
-  for (const patientId of activePatientIds) patientIds.add(patientId);
-  for (const patientId of encounterPatientIds) patientIds.add(patientId);
+  for (const patientId of activePatients.ids) patientIds.add(patientId);
+  for (const patientId of encounterPatients.ids) patientIds.add(patientId);
+  if (activePatients.error) {
+    summary.errors.push({ patientId: '(patients)', message: activePatients.error });
+  }
+  if (encounterPatients.error) {
+    summary.errors.push({ patientId: '(encounters)', message: encounterPatients.error });
+  }
 
   summary.patientsDiscovered = patientIds.size;
   summary.sinceDate = sinceDate;
@@ -257,7 +267,21 @@ export async function runYardiFhirSyncForTarget(
     }
   }
 
-  await options.cursorStore.set(cursorKey, new Date().toISOString());
+  const discoveryComplete = activePatients.complete && encounterPatients.complete;
+  if (discoveryComplete) {
+    await options.cursorStore.set(cursorKey, new Date().toISOString());
+  } else {
+    logger.warn(
+      {
+        companyKey: target.companyKey,
+        communityId: target.communityId,
+        organizationId: target.organizationId,
+        patientListComplete: activePatients.complete,
+        encounterListComplete: encounterPatients.complete,
+      },
+      'yardi_fhir_cursor_not_advanced',
+    );
+  }
   summary.completedAt = new Date().toISOString();
 
   logger.info(
@@ -273,6 +297,72 @@ export async function runYardiFhirSyncForTarget(
   );
 
   return summary;
+}
+
+type DiscoveryResult = {
+  ids: string[];
+  complete: boolean;
+  error?: string;
+};
+
+async function discoverActivePatients(
+  client: YardiFhirClient,
+  organizationId: string,
+): Promise<DiscoveryResult> {
+  try {
+    return {
+      ids: await client.listActivePatientIds(organizationId),
+      complete: true,
+    };
+  } catch (error) {
+    if (error instanceof YardiFhirSearchTruncatedError) {
+      const ids = collectPatientIdsFromBundles(error.pages);
+      const message = `Active patient list for organization ${organizationId} stopped early after ${ids.length} residents. ${error.message}`;
+      logger.warn({ organizationId, residents: ids.length, error: error.message }, 'yardi_fhir_patient_list_partial');
+      return { ids, complete: false, error: message };
+    }
+    throw error;
+  }
+}
+
+async function discoverEncounterPatients(
+  client: YardiFhirClient,
+  organizationId: string,
+  sinceDate: string,
+): Promise<DiscoveryResult> {
+  try {
+    return {
+      ids: await client.listEncounterPatientIdsSince(sinceDate, organizationId),
+      complete: true,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof YardiFhirSearchTruncatedError) {
+      const ids = collectPatientIdsFromEncounterBundles(error.pages);
+      logger.warn(
+        { organizationId, sinceDate, residents: ids.length, error: message },
+        'yardi_fhir_encounter_list_partial',
+      );
+      return {
+        ids,
+        complete: false,
+        error: `Encounter list for organization ${organizationId} stopped early. ${message}`,
+      };
+    }
+
+    const retryable = isRetryableFhirError(error);
+    logger.warn(
+      { organizationId, sinceDate, error: message, retryable },
+      'yardi_fhir_encounter_discovery_failed',
+    );
+    return {
+      ids: [],
+      complete: !retryable,
+      error: retryable
+        ? `Encounter list for organization ${organizationId} failed. ${message}`
+        : undefined,
+    };
+  }
 }
 
 export function buildCanonicalResidentBundle(args: {
